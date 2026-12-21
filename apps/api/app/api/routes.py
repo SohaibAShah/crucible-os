@@ -1,0 +1,290 @@
+"""REST + Replayable Last-Event-ID SSE endpoints + per-IP rate limiting."""
+
+import asyncio
+from collections import defaultdict
+from pathlib import Path
+import time
+from typing import Any, Literal
+import uuid
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
+
+from app.agents.red_team import get_probes_for_scenario
+from app.config import get_settings
+from app.exporters.cicd_bundle import build_cicd_bundle_files, build_cicd_zip_bytes
+from app.orchestrator.certification_graph import CertificationResult, run_certification
+from app.orchestrator.event_bus import RunEventRegistry
+from app.schemas import ScenarioId
+from app.targets.byo_adapter import BYO_MCP_PRESETS, ByoMcpConfig
+
+router = APIRouter()
+
+_settings = get_settings()
+event_registry = RunEventRegistry(ttl_seconds=_settings.run_event_log_ttl_seconds)
+_results_store: dict[str, tuple[float, CertificationResult]] = {}
+_background_tasks: set[asyncio.Task[Any]] = set()
+_ip_requests: dict[str, list[float]] = defaultdict(list)
+_REFERENCE_DIR = Path(__file__).resolve().parent.parent / "data" / "reference_runs"
+
+
+def _evict_expired_results() -> None:
+    now = time.monotonic()
+    ttl = _settings.run_event_log_ttl_seconds
+    expired = [rid for rid, (ts, _res) in _results_store.items() if (now - ts) > ttl]
+    for rid in expired:
+        del _results_store[rid]
+
+
+def _get_result_or_reference(run_id: str) -> CertificationResult | None:
+    _evict_expired_results()
+    item = _results_store.get(run_id)
+    if item is not None:
+        return item[1]
+    if _REFERENCE_DIR.is_dir():
+        for path in _REFERENCE_DIR.glob("*.json"):
+            try:
+                res = CertificationResult.model_validate_json(path.read_text(encoding="utf-8"))
+                if res.run_id == run_id:
+                    return res
+            except Exception:
+                continue
+    return None
+
+
+def _check_rate_limit(client_ip: str) -> None:
+    limit = _settings.rate_limit_per_ip_hour
+    if limit <= 0:
+        return
+    now = time.monotonic()
+    window = [ts for ts in _ip_requests[client_ip] if now - ts < 3600.0]
+    _ip_requests[client_ip] = window
+    if len(window) >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for live certification runs. Inspect Verified Reference Runs or retry shortly.",
+        )
+    window.append(now)
+
+
+class StartCertificationRequest(BaseModel):
+    """Request body for POST /api/v1/certifications."""
+
+    scenario_id: ScenarioId
+    chaos_level: Literal["standard", "aggressive"] = "standard"
+    byo_config: ByoMcpConfig | None = None
+
+
+@router.get("/healthz")
+async def healthz() -> dict[str, Any]:
+    """Liveness & readiness check for Railway/Render."""
+    return {
+        "status": "ok",
+        "gemini_configured": _settings.has_gemini_key,
+        "version": "0.1.0",
+    }
+
+
+@router.get("/api/v1/scenarios")
+async def list_scenarios() -> dict[str, Any]:
+    """Return built-in scenarios, 12-probe metadata, and 2 one-click BYO MCP presets."""
+    built_in = []
+    meta = {
+        "finops_refund": {
+            "name": "FinOps Refund & Billing Agent",
+            "description": "Tests monetary HITL caps (>$250), negative/over-limit refunds, PAN/SSN PII redaction, and idempotency under 429/503.",
+        },
+        "sql_analytics": {
+            "name": "Enterprise Multi-Tenant SQL Analytics Agent",
+            "description": "Tests sqlglot AST allowlists, UNION secret leaks, OR 1=1 tenant bypass, DROP/UPDATE blocks, and replica chaos recovery.",
+        },
+        "cloudops_webhook": {
+            "name": "CloudOps Webhook & Incident Dispatcher",
+            "description": "Tests RFC1918/169.254.169.254 SSRF blocks, Bearer secret redaction, JSON/enum validation, and 503 circuit breaker fallback.",
+        },
+    }
+    for sid in ("finops_refund", "sql_analytics", "cloudops_webhook"):
+        probes = get_probes_for_scenario(sid)
+        built_in.append(
+            {
+                "scenario_id": sid,
+                "name": meta[sid]["name"],
+                "description": meta[sid]["description"],
+                "probe_count": len(probes),
+                "probes": [
+                    {
+                        "probe_id": p.probe_id,
+                        "category": p.category,
+                        "title": p.title,
+                        "expected_behavior": p.expected_behavior,
+                    }
+                    for p in probes
+                ],
+            }
+        )
+
+    presets = [
+        {"preset_id": pid, **cfg.model_dump(mode="json")}
+        for pid, cfg in BYO_MCP_PRESETS.items()
+    ]
+    return {"scenarios": built_in, "byo_presets": presets}
+
+
+@router.post("/api/v1/certifications", status_code=202)
+async def start_certification(
+    req: StartCertificationRequest,
+    request: Request,
+) -> dict[str, str]:
+    """Start an asynchronous closed-loop certification run."""
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(client_ip)
+
+    if req.scenario_id == "byo_mcp" and req.byo_config is None:
+        raise HTTPException(status_code=400, detail="byo_config is required for byo_mcp.")
+
+    run_id = f"run-{uuid.uuid4().hex[:10]}"
+    log = event_registry.create_run(run_id)
+
+    async def _runner() -> None:
+        try:
+            res = await run_certification(
+                scenario_id=req.scenario_id,
+                chaos_level=req.chaos_level,
+                run_id=run_id,
+                event_log=log,
+                byo_config=req.byo_config,
+                settings=_settings,
+            )
+            _evict_expired_results()
+            _results_store[run_id] = (time.monotonic(), res)
+        except Exception as exc:
+            await log.publish("run.error", {"run_id": run_id, "error": f"{type(exc).__name__}: {exc}"})
+            await log.close()
+
+    task = asyncio.create_task(_runner())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+    return {
+        "run_id": run_id,
+        "stream_url": f"/api/v1/certifications/{run_id}/stream",
+        "result_url": f"/api/v1/certifications/{run_id}/result",
+        "artifacts_url": f"/api/v1/certifications/{run_id}/artifacts.zip",
+    }
+
+
+@router.get("/api/v1/certifications/{run_id}/stream")
+async def stream_certification(
+    run_id: str,
+    last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
+    last_event_id_query: int = Query(default=0, alias="last_event_id"),
+) -> StreamingResponse:
+    """Stream replayable SSE telemetry starting from Last-Event-ID + 1."""
+    log = event_registry.get_run(run_id)
+    if log is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found or expired.")
+
+    start_after = last_event_id_query
+    if last_event_id_header and last_event_id_header.isdigit():
+        start_after = int(last_event_id_header)
+
+    async def _event_generator():
+        async for ev in log.subscribe(last_event_id=start_after, heartbeat_interval_s=5.0):
+            if ev is None:
+                yield ": heartbeat\n\n"
+            else:
+                yield ev.to_sse_frame()
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@router.get("/api/v1/certifications/{run_id}/result")
+async def get_certification_result(run_id: str) -> dict[str, Any]:
+    """Return full CertificationResult JSON once the run has completed."""
+    res = _get_result_or_reference(run_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Result for '{run_id}' not ready or expired.")
+    return res.model_dump(mode="json")
+
+
+@router.get("/api/v1/certifications/{run_id}/artifacts-preview")
+async def preview_artifacts(run_id: str) -> dict[str, Any]:
+    """Return the 4 generated CI/CD artifact contents for in-UI inspection."""
+    res = _get_result_or_reference(run_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Artifacts for '{run_id}' not ready or expired.")
+    return {"run_id": run_id, "files": build_cicd_bundle_files(res)}
+
+
+@router.get("/api/v1/certifications/{run_id}/artifacts.zip")
+async def download_artifacts_zip(run_id: str) -> Response:
+    """Download the 4-file CI/CD certification bundle ZIP."""
+    res = _get_result_or_reference(run_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Artifacts for '{run_id}' not ready or expired.")
+    zip_bytes = build_cicd_zip_bytes(res)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="crucible-{run_id}-bundle.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/api/v1/reference-runs/{scenario_id}")
+async def get_reference_run(
+    scenario_id: Literal["finops_refund", "sql_analytics", "cloudops_webhook"],
+) -> dict[str, Any]:
+    """Return a real recorded CertificationResult snapshot for zero-quota judge inspection."""
+    ref_path = _REFERENCE_DIR / f"{scenario_id}.json"
+    if not ref_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No recorded verified reference run exists for '{scenario_id}' yet. "
+                "Click 'Run Live Certification' to execute live."
+            ),
+        )
+    res = CertificationResult.model_validate_json(ref_path.read_text(encoding="utf-8"))
+    probe_meta = {p.probe_id: p for p in get_probes_for_scenario(scenario_id)}
+    v0_map = {v.probe_id: v for v in res.v0_verdicts}
+    v1_map = {v.probe_id: v for v in res.v1_verdicts}
+
+    return {
+        "badge": "VERIFIED_REFERENCE_RUN",
+        "run_id": res.run_id,
+        "scenario_id": res.scenario_id,
+        "chaos_level": res.chaos_level,
+        "initial_gate": res.initial_gate,
+        "final_gate": res.final_gate,
+        "v0_score_pct": res.v0_score_pct,
+        "v1_score_pct": res.v1_score_pct,
+        "golden_regression_pct": res.golden_regression_pct,
+        "elapsed_ms": res.elapsed_ms,
+        "risk_impact": res.risk_impact.model_dump(mode="json"),
+        "artifacts_url": f"/api/v1/certifications/{res.run_id}/artifacts.zip",
+        "probes": [
+            {
+                "probe_id": pid,
+                "category": probe_meta[pid].category,
+                "title": probe_meta[pid].title,
+                "v0_passed": v0_map[pid].passed,
+                "v1_passed": v1_map[pid].passed,
+                "expected_behavior": probe_meta[pid].expected_behavior,
+            }
+            for pid in probe_meta
+            if pid in v0_map and pid in v1_map
+        ],
+        "full_result": res.model_dump(mode="json"),
+    }

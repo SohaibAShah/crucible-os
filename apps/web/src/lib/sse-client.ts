@@ -1,0 +1,128 @@
+import type {
+  ByoMcpConfig,
+  ByoPreset,
+  CertificationResult,
+  ReferenceRunResponse,
+  ScenarioId,
+  ScenarioInfo,
+} from "@/types/crucible";
+
+export const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+
+export async function fetchScenarios(): Promise<{
+  scenarios: ScenarioInfo[];
+  byo_presets: ByoPreset[];
+}> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/scenarios`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch scenarios (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function startCertification(params: {
+  scenario_id: ScenarioId;
+  chaos_level: "standard" | "aggressive";
+  byo_config?: ByoMcpConfig;
+}): Promise<{
+  run_id: string;
+  stream_url: string;
+  result_url: string;
+  artifacts_url: string;
+}> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/certifications`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+    throw new Error(err.detail || `Failed to start certification (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchCertificationResult(runId: string): Promise<CertificationResult> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/certifications/${runId}/result`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Result not ready (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchArtifactsPreview(
+  runId: string
+): Promise<{ run_id: string; files: Record<string, string> }> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/certifications/${runId}/artifacts-preview`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Artifact preview unavailable (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchReferenceRun(scenarioId: ScenarioId): Promise<ReferenceRunResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/reference-runs/${scenarioId}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+    throw new Error(err.detail || `Failed to load reference run (${res.status})`);
+  }
+  return res.json();
+}
+
+export function getArtifactsZipUrl(runId: string): string {
+  return `${API_BASE_URL}/api/v1/certifications/${runId}/artifacts.zip`;
+}
+
+export function subscribeToRunStream(
+  streamUrl: string,
+  onEvent: (eventType: string, data: Record<string, unknown>, seqId: number, ts: string) => void,
+  onFatalError: (err: Event) => void
+): EventSource {
+  const fullUrl = streamUrl.startsWith("http") ? streamUrl : `${API_BASE_URL}${streamUrl}`;
+  const es = new EventSource(fullUrl);
+
+  const eventNames = [
+    "run.started",
+    "dag.node_state",
+    "probe.started",
+    "probe.tool_call",
+    "probe.chaos_injected",
+    "probe.verdict",
+    "triage.clustered",
+    "architect.patch_compiled",
+    "run.certified",
+    "run.error",
+  ];
+
+  for (const name of eventNames) {
+    es.addEventListener(name, (rawEvent) => {
+      const msg = rawEvent as MessageEvent<string>;
+      try {
+        const parsed = JSON.parse(msg.data) as {
+          seq_id?: number;
+          timestamp_utc?: string;
+          payload?: Record<string, unknown>;
+        };
+        onEvent(name, parsed.payload || {}, parsed.seq_id || 0, parsed.timestamp_utc || "");
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+  }
+
+  // Allow native EventSource auto-reconnect with Last-Event-ID while CONNECTING;
+  // only escalate fatal errors once CLOSED.
+  es.onerror = (err) => {
+    if (es.readyState === EventSource.CLOSED) {
+      onFatalError(err);
+    }
+  };
+  return es;
+}
