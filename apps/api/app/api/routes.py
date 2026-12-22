@@ -227,7 +227,7 @@ async def preview_artifacts(run_id: str) -> dict[str, Any]:
 
 @router.get("/api/v1/certifications/{run_id}/artifacts.zip")
 async def download_artifacts_zip(run_id: str) -> Response:
-    """Download the 4-file CI/CD certification bundle ZIP."""
+    """Download the CI/CD certification bundle ZIP (artifacts plus guard runtime)."""
     res = _get_result_or_reference(run_id)
     if res is None:
         raise HTTPException(status_code=404, detail=f"Artifacts for '{run_id}' not ready or expired.")

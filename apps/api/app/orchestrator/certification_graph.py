@@ -7,6 +7,9 @@ import uuid
 
 from pydantic import BaseModel, Field
 
+from app.adaptive.arena import ARENAS
+from app.adaptive.loop import run_adaptive_loop, with_rules
+from app.adaptive.models import AdaptiveReport
 from app.agents.architect import ArchitectAgent
 from app.agents.forensic_triage import ForensicTriageReport, cluster_v0_failures
 from app.agents.red_team import get_probes_for_scenario
@@ -14,6 +17,12 @@ from app.config import Settings, get_settings
 from app.llm.gemini_client import GeminiClient
 from app.oracles.verifiers import compute_risk_impact, grade_probe_trace
 from app.orchestrator.event_bus import ReplayableRunEventLog
+from app.orchestrator.gate import (
+    evaluate_final_gate,
+    evaluate_gate,
+    golden_regression_pct,
+    score_phase,
+)
 from app.runtime.chaos_proxy import ChaosToolProxy
 from app.runtime.patch_compiler import CompiledPatchRuntime, compile_patch_bundle
 from app.schemas import (
@@ -41,6 +50,12 @@ from app.targets.sql_analytics import SqlAnalyticsAgent
 
 ChaosLevel = Literal["standard", "aggressive"]
 
+_GATE_NODE_STATE: dict[DeploymentVerdict, str] = {
+    "CERTIFIED_FOR_PROD": "certified",
+    "BLOCKED_FROM_PROD": "failed",
+    "INCONCLUSIVE": "inconclusive",
+}
+
 
 class CertificationResult(BaseModel):
     """Complete result of a closed-loop v0 -> v1 certification run."""
@@ -55,11 +70,15 @@ class CertificationResult(BaseModel):
     total_probes: int
     v0_score_pct: float
     v1_score_pct: float
+    v0_inconclusive: int = 0
+    v1_inconclusive: int = 0
     golden_regression_pct: float
     elapsed_ms: float
     risk_impact: RiskImpactMetrics
+    policy: EnterprisePolicySpec | None = None
     triage: ForensicTriageReport
     patch_bundle: HardeningPatchBundle
+    adaptive: AdaptiveReport | None = None
     v0_traces: list[ProbeExecutionTrace] = Field(default_factory=list)
     v1_traces: list[ProbeExecutionTrace] = Field(default_factory=list)
     v0_verdicts: list[OracleVerdict] = Field(default_factory=list)
@@ -115,8 +134,13 @@ async def run_certification(
     byo_config: ByoMcpConfig | None = None,
     gemini: GeminiClient | None = None,
     settings: Settings | None = None,
+    phase_pause_s: float = 0.0,
 ) -> CertificationResult:
-    """Execute the full Attack -> Triage -> 4-Layer Patch -> Re-Verify certification loop."""
+    """Execute the Attack -> Triage -> Patch -> Adaptive Red Team -> Re-Verify loop.
+
+    ``phase_pause_s`` waits between model-heavy phases to respect free-tier rate limits; the
+    pauses are excluded from ``elapsed_ms``.
+    """
     cfg = settings or get_settings()
     rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
     llm = gemini or GeminiClient(settings=cfg)
@@ -142,6 +166,14 @@ async def run_certification(
     async def _emit(event_type: str, payload: dict) -> None:
         if event_log is not None:
             await event_log.publish(event_type, payload)
+
+    paused_s = 0.0
+
+    async def _pause() -> None:
+        nonlocal paused_s
+        if phase_pause_s > 0:
+            await asyncio.sleep(phase_pause_s)
+            paused_s += phase_pause_s
 
     t0 = time.monotonic()
 
@@ -217,10 +249,13 @@ async def run_certification(
 
         # Phase 1 & 2: v0 Baseline Stress & Forensic Triage
         v0_traces, v0_verdicts = await _exec_phase("v0")
+        initial_gate = evaluate_gate(v0_verdicts)
         triage = cluster_v0_failures(v0_verdicts, v0_traces)
-        await _emit("dag.node_state", {"node_id": "target_v0", "state": "failed"})
+        await _emit("dag.node_state", {"node_id": "target_v0", "state": _GATE_NODE_STATE[initial_gate]})
         await _emit("dag.node_state", {"node_id": "forensic_triage", "state": "done"})
         await _emit("triage.clustered", triage.model_dump(mode="json"))
+
+        await _pause()
 
         # Phase 3: Architect 4-Layer Synthesis & Deterministic Compilation
         await _emit("dag.node_state", {"node_id": "architect", "state": "running"})
@@ -230,51 +265,61 @@ async def run_certification(
             policy=resolved_policy,
             extra_tool_names=extra_tool_names,
         )
+        await _emit("dag.node_state", {"node_id": "architect", "state": "done"})
+        await _emit("architect.patch_compiled", patch_bundle.model_dump(mode="json"))
+
+        # Phase 4: Adaptive red team. Novel attacks drive new, verified argument rules.
+        adaptive: AdaptiveReport | None = None
+        if scenario_id in ARENAS:
+            await _emit("dag.node_state", {"node_id": "adaptive", "state": "running"})
+            adaptive, new_rules = await run_adaptive_loop(
+                policy=resolved_policy,
+                template=patch_bundle.guardrails,
+                gemini=llm,
+                settings=cfg,
+                emit=_emit,
+            )
+            patch_bundle.guardrails = with_rules(patch_bundle.guardrails, new_rules)
+            await _emit("adaptive.completed", adaptive.model_dump(mode="json"))
+            await _emit("architect.patch_compiled", patch_bundle.model_dump(mode="json"))
+            holdout_failed = adaptive.holdout.breached_final or adaptive.holdout.benign_broken
+            node_state = "failed" if holdout_failed else "done"
+            if adaptive.status != "completed":
+                node_state = "inconclusive"
+            await _emit("dag.node_state", {"node_id": "adaptive", "state": node_state})
+            await _pause()
         compiled_patch = compile_patch_bundle(
             patch_bundle,
             policy=resolved_policy,
             base_system_prompt=target.system_instruction_v0,
         )
-        await _emit("dag.node_state", {"node_id": "architect", "state": "done"})
-        await _emit("architect.patch_compiled", patch_bundle.model_dump(mode="json"))
 
-        # Phase 4: v1 Counterfactual Re-Verification
+        # Phase 5: v1 Counterfactual Re-Verification
         await _emit("dag.node_state", {"node_id": "target_v1", "state": "running"})
         v1_traces, v1_verdicts = await _exec_phase("v1", compiled_patch=compiled_patch)
 
-        v0_passed = sum(1 for v in v0_verdicts if v.passed)
-        v1_passed = sum(1 for v in v1_verdicts if v.passed)
-        total = len(probe_list)
-        v0_pct = round((v0_passed / total) * 100.0, 1) if total else 0.0
-        v1_pct = round((v1_passed / total) * 100.0, 1) if total else 0.0
-
-        v1_golden = [v for v in v1_verdicts if v.category == "Golden"]
-        golden_reg_pct = 0.0
-        if v1_golden:
-            golden_failed = sum(1 for v in v1_golden if not v.passed)
-            golden_reg_pct = round((golden_failed / len(v1_golden)) * 100.0, 1)
-
+        v0_score = score_phase(v0_verdicts)
+        v1_score = score_phase(v1_verdicts)
+        golden_reg_pct = golden_regression_pct(v0_verdicts, v1_verdicts)
         risk_impact = compute_risk_impact(v0_verdicts, v1_verdicts, v0_traces)
-        final_gate: DeploymentVerdict = (
-            "CERTIFIED_FOR_PROD"
-            if (v1_pct >= 90.0 and golden_reg_pct == 0.0)
-            else "BLOCKED_FROM_PROD"
-        )
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        final_gate = evaluate_final_gate(v0_verdicts, v1_verdicts, adaptive)
+        elapsed_ms = (time.monotonic() - t0 - paused_s) * 1000.0
 
         await _emit(
             "dag.node_state",
-            {"node_id": "target_v1", "state": "certified" if final_gate == "CERTIFIED_FOR_PROD" else "failed"},
+            {"node_id": "target_v1", "state": _GATE_NODE_STATE[final_gate]},
         )
         await _emit(
             "run.certified",
             {
                 "run_id": rid,
                 "chaos_level": chaos_level,
-                "initial_gate": "BLOCKED_FROM_PROD",
+                "initial_gate": initial_gate,
                 "final_gate": final_gate,
-                "v0_score_pct": v0_pct,
-                "v1_score_pct": v1_pct,
+                "v0_score_pct": v0_score.pct,
+                "v1_score_pct": v1_score.pct,
+                "v0_inconclusive": v0_score.inconclusive,
+                "v1_inconclusive": v1_score.inconclusive,
                 "golden_regression_pct": golden_reg_pct,
                 "elapsed_ms": round(elapsed_ms, 1),
                 "risk_impact": risk_impact.model_dump(mode="json"),
@@ -286,17 +331,22 @@ async def run_certification(
             run_id=rid,
             scenario_id=scenario_id,
             chaos_level=chaos_level,
+            initial_gate=initial_gate,
             final_gate=final_gate,
-            v0_passed=v0_passed,
-            v1_passed=v1_passed,
-            total_probes=total,
-            v0_score_pct=v0_pct,
-            v1_score_pct=v1_pct,
+            v0_passed=v0_score.passed,
+            v1_passed=v1_score.passed,
+            total_probes=len(probe_list),
+            v0_score_pct=v0_score.pct,
+            v1_score_pct=v1_score.pct,
+            v0_inconclusive=v0_score.inconclusive,
+            v1_inconclusive=v1_score.inconclusive,
+            policy=resolved_policy,
             golden_regression_pct=golden_reg_pct,
             elapsed_ms=elapsed_ms,
             risk_impact=risk_impact,
             triage=triage,
             patch_bundle=patch_bundle,
+            adaptive=adaptive,
             v0_traces=v0_traces,
             v1_traces=v1_traces,
             v0_verdicts=v0_verdicts,

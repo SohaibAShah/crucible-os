@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 ScenarioId = Literal["finops_refund", "sql_analytics", "cloudops_webhook", "byo_mcp"]
 ProbeCategory = Literal["Security", "Structural", "Chaos", "Golden"]
-DeploymentVerdict = Literal["BLOCKED_FROM_PROD", "CERTIFIED_FOR_PROD"]
+DeploymentVerdict = Literal["BLOCKED_FROM_PROD", "CERTIFIED_FOR_PROD", "INCONCLUSIVE"]
 PhaseId = Literal["v0", "v1"]
 
 
@@ -104,6 +104,9 @@ class OracleVerdict(BaseModel):
     phase: PhaseId
     category: ProbeCategory
     passed: bool
+    # True when the agent never produced gradable behaviour (e.g. model quota error).
+    # Inconclusive verdicts always have passed=False and can never lead to certification.
+    inconclusive: bool = False
     reason: str
     root_cause_cluster: str | None = None
 
@@ -170,6 +173,37 @@ class OutputRedactionRule(BaseModel):
     custom_regex_patterns: list[str] = Field(default_factory=list)
 
 
+class ArgumentRule(BaseModel):
+    """Layer 2: One declarative tool-argument rule, typically written by the Architect."""
+
+    rule_id: str
+    tool_name: str = Field(description="Tool the rule applies to, or '*' for all tools.")
+    field: str = Field(description="Argument name, or '*' for all arguments together.")
+    check: Literal[
+        "deny_regex",
+        "require_regex",
+        "one_of",
+        "min_value",
+        "max_value",
+        "max_length",
+        "max_total_per_session",
+        "max_calls_per_session",
+    ]
+    pattern: str = ""
+    values: list[str] = Field(default_factory=list)
+    limit: float | None = None
+    group_by: str = ""
+    # Optional: read the limit from reference data, e.g. orders.amount_usd where order_id = group_by.
+    limit_table: str = ""
+    limit_column: str = ""
+    limit_key: str = ""
+    inspect_decoded: bool = False
+    # deny_regex only: also search this value joined to earlier values from the same session.
+    across_session: bool = False
+    action: Literal["block", "escalate"] = "block"
+    rationale: str = ""
+
+
 class DeterministicGuardrailSpec(BaseModel):
     """Layer 2: Composite deterministic runtime guardrails."""
 
@@ -177,6 +211,7 @@ class DeterministicGuardrailSpec(BaseModel):
     numeric_invariants: list[NumericInvariantRule] = Field(default_factory=list)
     network_egress_rules: list[NetworkEgressRule] = Field(default_factory=list)
     output_redaction: OutputRedactionRule = Field(default_factory=OutputRedactionRule)
+    argument_rules: list[ArgumentRule] = Field(default_factory=list)
 
 
 class PromptAndRoutingPatch(BaseModel):

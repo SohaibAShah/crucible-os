@@ -1,7 +1,15 @@
 "use client";
 
-import { useMemo } from "react";
-import { Background, Controls, type Edge, type Node, Position, ReactFlow } from "@xyflow/react";
+import { useEffect, useMemo, useRef } from "react";
+import {
+  Background,
+  Controls,
+  type Edge,
+  type Node,
+  Position,
+  ReactFlow,
+  type ReactFlowInstance,
+} from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type { DagNodeStatus } from "@/types/crucible";
 
@@ -13,18 +21,35 @@ const NODE_STYLE_BY_STATE: Record<DagNodeStatus, { border: string; bg: string; b
   idle: { border: "#334155", bg: "#0F172A", badge: "IDLE" },
   running: { border: "#38BDF8", bg: "#0C2D48", badge: "RUNNING" },
   failed: { border: "#F43F5E", bg: "#3B1222", badge: "FAILED GATE" },
+  inconclusive: { border: "#F59E0B", bg: "#33230A", badge: "NOT GRADED" },
   done: { border: "#10B981", bg: "#0C2D24", badge: "COMPLETE" },
   certified: { border: "#10B981", bg: "#064E3B", badge: "CERTIFIED" },
 };
 
+const NODE_ORDER = ["target_v0", "forensic_triage", "architect", "adaptive", "target_v1"];
+
 export function OrchestrationDag({ nodeStates }: OrchestrationDagProps) {
+  const flowRef = useRef<ReactFlowInstance | null>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
+
+  // The panel grows to match the probe table after first render, so refit when it resizes.
+  useEffect(() => {
+    if (!canvasRef.current) return;
+    const observer = new ResizeObserver(() => {
+      requestAnimationFrame(() => void flowRef.current?.fitView({ padding: 0.25 }));
+    });
+    observer.observe(canvasRef.current);
+    return () => observer.disconnect();
+  }, []);
+
   const nodes: Node[] = useMemo(() => {
     const defs = [
-      { id: "target_v0", label: "Target Agent (v0)", sub: "Unhardened Sandbox", x: 10, y: 120 },
-      { id: "forensic_triage", label: "Forensic Triage", sub: "Deterministic Oracles", x: 280, y: 30 },
-      { id: "architect", label: "4-Layer Architect", sub: "Patch Bundle + Policy", x: 280, y: 210 },
-      { id: "target_v1", label: "Target Agent (v1)", sub: "Compiled Middleware", x: 550, y: 120 },
-    ];
+      { id: "target_v0", label: "Target Agent (v0)", sub: "12 probes, no guardrails" },
+      { id: "forensic_triage", label: "Forensic Triage", sub: "Deterministic oracles" },
+      { id: "architect", label: "4-Layer Architect", sub: "Policy-template guardrails" },
+      { id: "adaptive", label: "Adaptive Red Team", sub: "Unseen attacks → verified rules" },
+      { id: "target_v1", label: "Target Agent (v1)", sub: "Same 12 probes, hardened" },
+    ].map((d, i) => ({ ...d, x: 0, y: i * 104 }));
 
     return defs.map((d) => {
       const st: DagNodeStatus = nodeStates[d.id] || "idle";
@@ -32,8 +57,8 @@ export function OrchestrationDag({ nodeStates }: OrchestrationDagProps) {
       return {
         id: d.id,
         position: { x: d.x, y: d.y },
-        sourcePosition: Position.Right,
-        targetPosition: Position.Left,
+        sourcePosition: Position.Bottom,
+        targetPosition: Position.Top,
         data: {
           label: (
             <div className="w-full text-left">
@@ -48,7 +73,7 @@ export function OrchestrationDag({ nodeStates }: OrchestrationDagProps) {
           ),
         },
         style: {
-          width: 228,
+          width: 270,
           background: colors.bg,
           border: `1.5px solid ${colors.border}`,
           borderRadius: "10px",
@@ -61,29 +86,14 @@ export function OrchestrationDag({ nodeStates }: OrchestrationDagProps) {
   }, [nodeStates]);
 
   const edges: Edge[] = useMemo(
-    () => [
-      {
-        id: "e-v0-triage",
-        source: "target_v0",
-        target: "forensic_triage",
-        animated: nodeStates.target_v0 === "running" || nodeStates.forensic_triage === "running",
+    () =>
+      NODE_ORDER.slice(1).map((target, i) => ({
+        id: `e-${target}`,
+        source: NODE_ORDER[i],
+        target,
+        animated: nodeStates[target] === "running",
         style: { stroke: "#475569", strokeWidth: 2 },
-      },
-      {
-        id: "e-triage-arch",
-        source: "forensic_triage",
-        target: "architect",
-        animated: nodeStates.architect === "running",
-        style: { stroke: "#38BDF8", strokeWidth: 2 },
-      },
-      {
-        id: "e-arch-v1",
-        source: "architect",
-        target: "target_v1",
-        animated: nodeStates.target_v1 === "running",
-        style: { stroke: "#10B981", strokeWidth: 2 },
-      },
-    ],
+      })),
     [nodeStates]
   );
 
@@ -94,20 +104,24 @@ export function OrchestrationDag({ nodeStates }: OrchestrationDagProps) {
           Live Closed-Loop Orchestration DAG
         </span>
         <span className="font-mono text-[11px] text-slate-400">
-          Attack → Triage → 4-Layer Patch → Re-Verify
+          Attack → Patch → Adapt → Re-Verify
         </span>
       </div>
-      <div className="flex-1">
+      <div ref={canvasRef} className="flex-1">
         <ReactFlow
           nodes={nodes}
           edges={edges}
           fitView
+          maxZoom={1}
+          onInit={(instance) => {
+            flowRef.current = instance;
+          }}
           proOptions={{ hideAttribution: true }}
           nodesDraggable={false}
           nodesConnectable={false}
           elementsSelectable={false}
         >
-          <Background color="#1E293B" gap={18} />
+          <Background bgColor="#121826" color="#1E293B" gap={18} />
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>

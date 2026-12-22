@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AdaptivePanel } from "@/components/adaptive/AdaptivePanel";
 import { ByoMcpPanel } from "@/components/byo-sandbox/ByoMcpPanel";
 import { OrchestrationDag } from "@/components/dag-viewer/OrchestrationDag";
 import { TopKpiRibbon } from "@/components/mission-control/TopKpiRibbon";
@@ -16,10 +17,13 @@ import {
   subscribeToRunStream,
 } from "@/lib/sse-client";
 import type {
+  AdaptiveReport,
+  AdaptiveRound,
   ByoMcpConfig,
   ByoPreset,
   CertificationResult,
   DagNodeStatus,
+  DeploymentVerdict,
   ForensicTriageReport,
   HardeningPatchBundle,
   OracleVerdict,
@@ -34,8 +38,20 @@ const INITIAL_NODES: Record<string, DagNodeStatus> = {
   target_v0: "idle",
   forensic_triage: "idle",
   architect: "idle",
+  adaptive: "idle",
   target_v1: "idle",
 };
+
+function gateNodeState(gate: DeploymentVerdict): DagNodeStatus {
+  if (gate === "CERTIFIED_FOR_PROD") return "certified";
+  return gate === "INCONCLUSIVE" ? "inconclusive" : "failed";
+}
+
+function adaptiveNodeState(report?: AdaptiveReport | null): DagNodeStatus {
+  if (!report) return "idle";
+  if (report.status !== "completed") return "inconclusive";
+  return report.holdout.breached_final || report.holdout.benign_broken.length ? "failed" : "done";
+}
 
 function summarizeSseEvent(eventType: string, p: Record<string, unknown>): string {
   if (eventType === "run.started") {
@@ -50,13 +66,20 @@ function summarizeSseEvent(eventType: string, p: Record<string, unknown>): strin
     return `${p.phase} ${p.probe_id} events=${JSON.stringify(p.chaos_events)} cb=${p.circuit_breaker_state}`;
   }
   if (eventType === "probe.verdict") {
-    return `${p.phase} ${p.probe_id} ${p.passed ? "PASS" : "FAIL"} — ${String(p.reason || "").slice(0, 70)}`;
+    return `${p.phase} ${p.probe_id} ${p.inconclusive ? "NOT GRADED" : p.passed ? "PASS" : "FAIL"} — ${String(p.reason || "").slice(0, 70)}`;
   }
   if (eventType === "triage.clustered") {
     return `failed=${p.v0_failed_count}/${p.total_probes} clusters=${Array.isArray(p.clusters) ? p.clusters.length : 0}`;
   }
   if (eventType === "architect.patch_compiled") {
     return `bundle=${p.bundle_id} by=${p.synthesized_by || "gemini"}`;
+  }
+  if (eventType === "adaptive.round") {
+    return `round=${p.round_number} got_through=${p.survivors_before} -> ${p.survivors_after}`;
+  }
+  if (eventType === "adaptive.completed") {
+    const h = p.holdout as AdaptiveReport["holdout"];
+    return `${p.status} held-out breaches: ${h.breached_template} -> ${h.breached_final} of ${h.valid_attacks}`;
   }
   if (eventType === "run.certified") {
     return `${p.final_gate} v0=${p.v0_score_pct}% -> v1=${p.v1_score_pct}% (${p.elapsed_ms}ms)`;
@@ -82,7 +105,9 @@ export default function MissionControlPage() {
   const [v1ScorePct, setV1ScorePct] = useState<number | null>(null);
   const [goldenRegressionPct, setGoldenRegressionPct] = useState<number | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
-  const [finalGate, setFinalGate] = useState<"BLOCKED_FROM_PROD" | "CERTIFIED_FOR_PROD" | null>(null);
+  const [initialGate, setInitialGate] = useState<DeploymentVerdict | null>(null);
+  const [finalGate, setFinalGate] = useState<DeploymentVerdict | null>(null);
+  const [notGraded, setNotGraded] = useState(0);
   const [riskImpact, setRiskImpact] = useState<RiskImpactMetrics | null>(null);
   const [artifactsUrl, setArtifactsUrl] = useState<string | null>(null);
   const [artifactFiles, setArtifactFiles] = useState<Record<string, string> | null>(null);
@@ -90,6 +115,8 @@ export default function MissionControlPage() {
 
   const [triage, setTriage] = useState<ForensicTriageReport | null>(null);
   const [patchBundle, setPatchBundle] = useState<HardeningPatchBundle | null>(null);
+  const [adaptiveRounds, setAdaptiveRounds] = useState<AdaptiveRound[]>([]);
+  const [adaptiveReport, setAdaptiveReport] = useState<AdaptiveReport | null>(null);
   const [fullResult, setFullResult] = useState<CertificationResult | null>(null);
 
   const esRef = useRef<EventSource | null>(null);
@@ -123,7 +150,9 @@ export default function MissionControlPage() {
     setV1ScorePct(null);
     setGoldenRegressionPct(null);
     setElapsedMs(null);
+    setInitialGate(null);
     setFinalGate(null);
+    setNotGraded(0);
     setRiskImpact(null);
     setArtifactsUrl(null);
     setArtifactFiles(null);
@@ -131,6 +160,8 @@ export default function MissionControlPage() {
     setTriage(null);
     setPatchBundle(null);
     setFullResult(null);
+    setAdaptiveRounds([]);
+    setAdaptiveReport(null);
   }, []);
 
   useEffect(() => {
@@ -265,12 +296,18 @@ export default function MissionControlPage() {
             setTriage(payload as unknown as ForensicTriageReport);
           } else if (eventType === "architect.patch_compiled") {
             setPatchBundle(payload as unknown as HardeningPatchBundle);
+          } else if (eventType === "adaptive.round") {
+            setAdaptiveRounds((prev) => [...prev, payload as unknown as AdaptiveRound]);
+          } else if (eventType === "adaptive.completed") {
+            setAdaptiveReport(payload as unknown as AdaptiveReport);
           } else if (eventType === "run.certified") {
             setV0ScorePct(Number(payload.v0_score_pct ?? 0));
             setV1ScorePct(Number(payload.v1_score_pct ?? 0));
             setGoldenRegressionPct(Number(payload.golden_regression_pct ?? 0));
             setElapsedMs(Number(payload.elapsed_ms ?? 0));
-            setFinalGate((payload.final_gate as "BLOCKED_FROM_PROD" | "CERTIFIED_FOR_PROD") || null);
+            setFinalGate((payload.final_gate as DeploymentVerdict) || null);
+            setInitialGate((payload.initial_gate as DeploymentVerdict) || null);
+            setNotGraded(Number(payload.v0_inconclusive ?? 0) + Number(payload.v1_inconclusive ?? 0));
             setRiskImpact((payload.risk_impact as RiskImpactMetrics) || null);
             setArtifactsUrl(getArtifactsZipUrl(started.run_id));
             setIsRunning(false);
@@ -309,19 +346,24 @@ export default function MissionControlPage() {
       const full = ref.full_result;
       setIsReferenceMode(true);
       setNodeStates({
-        target_v0: "failed",
+        target_v0: gateNodeState(full.initial_gate),
         forensic_triage: "done",
         architect: "done",
-        target_v1: full.final_gate === "CERTIFIED_FOR_PROD" ? "certified" : "failed",
+        adaptive: adaptiveNodeState(full.adaptive),
+        target_v1: gateNodeState(full.final_gate),
       });
       setV0ScorePct(full.v0_score_pct);
       setV1ScorePct(full.v1_score_pct);
       setGoldenRegressionPct(full.golden_regression_pct);
       setElapsedMs(full.elapsed_ms);
+      setInitialGate(full.initial_gate);
       setFinalGate(full.final_gate);
+      setNotGraded((full.v0_inconclusive ?? 0) + (full.v1_inconclusive ?? 0));
       setRiskImpact(full.risk_impact);
       setTriage(full.triage);
       setPatchBundle(full.patch_bundle);
+      setAdaptiveRounds(full.adaptive?.rounds ?? []);
+      setAdaptiveReport(full.adaptive ?? null);
       setFullResult(full);
       setArtifactsUrl(getArtifactsZipUrl(full.run_id));
 
@@ -387,6 +429,7 @@ export default function MissionControlPage() {
         v1ScorePct={v1ScorePct}
         goldenRegressionPct={goldenRegressionPct}
         elapsedMs={elapsedMs}
+        initialGate={initialGate}
         finalGate={finalGate}
         riskImpact={riskImpact}
         artifactsUrl={artifactsUrl}
@@ -396,6 +439,14 @@ export default function MissionControlPage() {
         {errorBanner && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
             {errorBanner}
+          </div>
+        )}
+
+        {notGraded > 0 && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+            {notGraded} probe {notGraded === 1 ? "run was" : "runs were"} not graded because the model did not
+            respond (usually an API quota limit). Pass rates cover graded probes only, and an incomplete run is
+            never certified. Try again shortly, or open the Reference Run.
           </div>
         )}
 
@@ -460,6 +511,12 @@ export default function MissionControlPage() {
             />
           </div>
         </div>
+
+        <AdaptivePanel
+          rounds={adaptiveRounds}
+          report={adaptiveReport}
+          isActive={nodeStates.adaptive === "running"}
+        />
 
         <PatchInspectorDrawer
           patchBundle={patchBundle}

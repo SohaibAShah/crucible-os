@@ -29,6 +29,8 @@ class InMemorySQLiteSandbox:
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.tables = tables or []
+        # Agent-written SQL runs here: never let it ATTACH or VACUUM INTO files on the host.
+        self.conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         if schema_sql.strip():
             self.conn.executescript(schema_sql)
         if seed_sql.strip():

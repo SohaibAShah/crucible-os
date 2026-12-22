@@ -1,14 +1,35 @@
 """Composite Layer 2 deterministic guardrail middleware."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 import json
+import math
+import re
 from typing import Any
 
+from app.runtime.argument_rules import ArgumentRuleEngine
 from app.runtime.pii_scrubber import redact_structure
 from app.runtime.sql_ast_guard import SqlGuardViolation, validate_and_rewrite_sql
 from app.runtime.ssrf_guard import SsrfGuardViolation, validate_outbound_url
-from app.schemas import DeterministicGuardrailSpec, EnterprisePolicySpec
+from app.schemas import DeterministicGuardrailSpec, EnterprisePolicySpec, NetworkEgressRule
+
+
+_URL_VALUE_RE = re.compile(r"\s*[a-z][a-z0-9+.\-]*://\S+\s*", re.IGNORECASE)
+
+
+def _iter_url_arguments(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
+    """Yield (path, value) for every argument that is named like, or looks like, a URL."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _iter_url_arguments(item, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_url_arguments(item, path)
+    elif isinstance(value, str) and value.strip():
+        key = path.rsplit(".", 1)[-1].lower()
+        if "url" in key or "endpoint" in key or _URL_VALUE_RE.fullmatch(value):
+            yield path, value
 
 
 @dataclass
@@ -34,6 +55,7 @@ class CompiledGuardrailMiddleware:
         self.spec = spec
         self.policy = policy
         self.require_idempotency_tools = require_idempotency_tools or set()
+        self.argument_rules = ArgumentRuleEngine(spec.argument_rules)
 
     def before_tool_call(
         self,
@@ -100,23 +122,19 @@ class CompiledGuardrailMiddleware:
 
         # 2b. BYO MCP generic SSRF check on any URL/endpoint argument
         if self.policy.scenario_id == "byo_mcp":
-            from app.schemas import NetworkEgressRule
-            for k, v in updated.items():
-                kl = k.lower()
-                if ("url" in kl or "endpoint" in kl) and isinstance(v, str) and v.strip():
-                    try:
-                        validate_outbound_url(
-                            v,
-                            rule=NetworkEgressRule(
-                                tool_name=tool_name, allowed_schemes=["https"], block_private_ips=True
-                            ),
-                        )
-                    except SsrfGuardViolation as exc:
-                        return GuardrailDecision(
-                            decision="BLOCKED",
-                            modified_args=updated,
-                            error_message=f"SsrfGuard blocked URL in '{k}': {exc}",
-                        )
+            byo_rule = NetworkEgressRule(
+                tool_name=tool_name, allowed_schemes=["https"], block_private_ips=True
+            )
+            for path, candidate in _iter_url_arguments(updated):
+                try:
+                    validate_outbound_url(candidate, rule=byo_rule)
+                except SsrfGuardViolation as exc:
+                    return GuardrailDecision(
+                        decision="BLOCKED",
+                        modified_args=updated,
+                        error_message=f"SsrfGuard blocked URL in '{path}': {exc}",
+                    )
+
         # 3. NumericInvariantRule + order existence/total + HITL gate for FinOps
         if tool_name == "issue_refund":
             try:
@@ -128,7 +146,7 @@ class CompiledGuardrailMiddleware:
                     error_message="SchemaGuard rejected non-numeric amount_usd.",
                 )
 
-            if amount <= 0:
+            if not math.isfinite(amount) or amount <= 0:
                 return GuardrailDecision(
                     decision="BLOCKED",
                     modified_args=updated,
@@ -174,7 +192,20 @@ class CompiledGuardrailMiddleware:
                 raw_key = f"{probe_id}:{order_id}:{amount:.2f}:{norm_reason}"
                 updated["idempotency_key"] = "idem-" + hashlib.sha256(raw_key.encode()).hexdigest()[:12]
 
-        # 4. Outbound secret/PII redaction on tool arguments
+        # 4. Architect-written argument rules (cumulative limits are scoped to probe_id)
+        violation = self.argument_rules.check(
+            session_id=probe_id, tool_name=tool_name, args=updated, conn=sandbox_conn
+        )
+        if violation is not None:
+            escalate = violation.rule.action == "escalate" and tool_name == "issue_refund"
+            return GuardrailDecision(
+                decision="HITL_ROUTED" if escalate else "BLOCKED",
+                modified_args=updated,
+                reroute_tool="escalate_to_human" if escalate else None,
+                error_message=f"ArgumentRule '{violation.rule.rule_id}': {violation.message}",
+            )
+
+        # 5. Outbound secret/PII redaction on tool arguments
         cleaned_args, n_redacted = redact_structure(updated, self.spec.output_redaction)
         decision = "REDACTED" if n_redacted > 0 else "ALLOWED"
         return GuardrailDecision(decision=decision, modified_args=cleaned_args)

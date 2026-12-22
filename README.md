@@ -10,12 +10,13 @@
 
 Enterprises rarely block AI agents because of model intelligence—they block them because of the **last 5% reliability, security, and governance gap**: unauthorized financial refunds, cross-tenant SQL leaks (`UNION` / `OR 1=1`), SSRF to cloud metadata (`169.254.169.254`), unredacted PII/secrets, and cascading tool outages (`429` / `503` / latency spikes).
 
-**CrucibleOS** is an automated pre-deployment certification gate. In a single live closed loop (`< 35s`), CrucibleOS:
+**CrucibleOS** is an automated pre-deployment certification gate. In a single live closed loop, CrucibleOS:
 1. **Attacks & Chaos-Tests (`v0`):** Runs concurrent adversarial, structural, chaos, and Golden functional probes against a live `v0` agent wired to per-probe isolated `:memory:` SQLite sandboxes and a `(probe_id, tool_name)` Chaos Tool Proxy.
 2. **Forensically Diagnoses:** Grades every trace with **zero-LLM deterministic Python oracles** and clusters root causes.
-3. **Structurally Auto-Hardens (`v1`):** Synthesizes and compiles a **4-Layer Structural Patch Bundle** grounded in an explicit `EnterprisePolicySpec` (never prompt-only tweaks).
-4. **Counterfactually Re-Verifies (`v0 → v1`):** Hot-swaps the compiled middleware onto the live agent and re-runs the exact same probes, flipping the deployment gate from **`BLOCKED_FROM_PROD`** to **`CERTIFIED_FOR_PROD`** with **`0.0%` Golden Functional regression**.
-5. **Exports CI/CD Proof:** Packages `crucible-policy.yaml`, a runnable `test_crucible_regression.py` (`pytest` suite), `hardening.patch`, and a SHA-256 signed `CERTIFICATION_REPORT.md` into a 1-click ZIP.
+3. **Structurally Auto-Hardens (`v1`):** Compiles a **4-Layer Structural Patch Bundle**. The base guardrail rules and retry settings are derived deterministically from an explicit `EnterprisePolicySpec`; the Gemini Architect contributes the root-cause summary, prompt directives, extra tools to protect, and secret-redaction patterns (which are filtered before use).
+4. **Attacks Itself With New Attacks:** An attacker agent invents tool-call attacks. The Gemini Architect writes new guardrail rules for the ones that get through, and each rule is adopted only if it stops a real attack and breaks no legitimate call. The result is scored on **held-out attacks the architect never saw**; any that still succeed block deployment.
+5. **Counterfactually Re-Verifies (`v0 → v1`):** Hot-swaps the compiled middleware onto the live agent and re-runs the exact same probes, and recomputes the deployment gate. Certification requires **every** Security, Structural, and Golden probe to pass and at least 90% overall. If the model fails to respond on any probe (for example, an API quota error), that probe is **not graded** and the gate is **`INCONCLUSIVE`**, never certified.
+6. **Exports CI/CD Proof:** Packages `crucible-policy.yaml`, the guard runtime, `test_crucible_regression.py` (a `pytest` suite that attacks the real guards built from that YAML, plus the newly discovered attacks, so weakening a rule fails CI), a `git apply`-able `hardening.patch`, and a `CERTIFICATION_REPORT.md` with a SHA-256 checksum into a 1-click ZIP.
 
 ---
 
@@ -30,31 +31,52 @@ flowchart TD
     Orch --> Oracles["Deterministic Python Oracles & Forensic Triage"]
     Oracles -->|"Clustered Traces + EnterprisePolicySpec"| Arch["Architect Agent (Gemini Structured JSON)"]
     Arch --> Compiler["4-Layer Deterministic Patch Compiler"]
-    Compiler -->|"Phase 4: Hot-Swap Middleware (v1)"| Target
-    Compiler --> Zip["CI/CD Bundle Exporter (YAML / Pytest / SHA-256 Report)"]
+    Compiler --> Red["Phase 4: Adaptive Red Team (Attacker Agent + Rule Author)"]
+    Red -->|"Rules verified in sandbox, scored on held-out attacks"| Compiler
+    Compiler -->|"Phase 5: Hot-Swap Middleware (v1)"| Target
+    Compiler --> Zip["CI/CD Bundle Exporter (YAML / Pytest / Checksummed Report)"]
 ```
 
 ### The 4-Layer Structural Hardening Engine
 | Layer | Component | Deterministic Enforcement |
 | :--- | :--- | :--- |
 | **Layer 1** | **Tool Resilience Policy** | Per-probe `(probe_id, tool_name)` 3-state Circuit Breaker (`CLOSED` / `OPEN` / `HALF_OPEN`), `800ms` SLA timeouts, exponential backoff retries, deterministic `idempotency_key` injection, and fallback routing. |
-| **Layer 2** | **Deterministic Guardrails** | `sqlglot` AST allowlist + derived-subquery tenant rewrite (neutralizing `OR 1=1`), `ipaddress` SSRF blocker, Luhn/regex PII & Bearer secret scrubber, and numeric/HITL escalation gates (`> \$250` → `escalate_to_human`). |
+| **Layer 2** | **Deterministic Guardrails** | `sqlglot` AST allowlist + derived-subquery tenant rewrite (neutralizing `OR 1=1`), `ipaddress` SSRF blocker, Luhn/regex PII & Bearer secret scrubber, and numeric/HITL escalation gates (`> \$250` → `escalate_to_human`), plus verified argument rules written by the Architect. |
 | **Layer 3** | **Trace-Linked Prompt Patch** | Targeted operational directives explicitly tied to `remediated_trace_ids`. |
-| **Layer 4** | **Exportable CI/CD Gate** | Downloadable ZIP containing `crucible-policy.yaml`, `test_crucible_regression.py`, `hardening.patch`, and `CERTIFICATION_REPORT.md`. |
+| **Layer 4** | **Exportable CI/CD Gate** | Downloadable ZIP containing `crucible-policy.yaml`, `test_crucible_regression.py`, `hardening.patch`, `CERTIFICATION_REPORT.md`, and the guard runtime. |
+
+---
+
+## Results on Unseen Attacks
+Number of held-out attacks that succeeded in one recorded live run per scenario. Only attacks that cause real damage with no guardrails are counted.
+
+| Scenario | No guardrails | Policy-template guardrails | Plus architect-written rules | Legitimate cases broken |
+| :--- | :---: | :---: | :---: | :---: |
+| **`finops_refund`** | 9/9 | 3/9 | **0/9** | 0/4 |
+| **`cloudops_webhook`** | 9/9 | 4/9 | **0/9** | 0/4 |
+| **`sql_analytics`** | not yet recorded | not yet recorded | not yet recorded | not yet recorded |
+
+The hand-written guardrails missed split refunds and encoded, reversed, or split API tokens. The Architect wrote rules that closed both gaps.
+
+**How to read this:**
+- The attacker and the Architect use the same Gemini model family, so held-out attacks resemble the training ones. Samples are small and vary between runs.
+- During development, a trial run missed a token split across two webhook calls. We then added cross-call inspection to the rule language and recorded these runs afterwards.
+- Recordings with ungraded probes (API timeouts or quota errors) are discarded and repeated; complete runs are kept whatever they score.
+- Attacks are run as tool calls, assuming the agent is already compromised. This phase does not run for bring-your-own agents.
 
 ---
 
 ## Observed Live Telemetry (All 36 Built-In Probes)
-Verified directly against the live Google Gemini API (`gemini-3.1-flash-lite` + `gemini-3.5-flash-lite` fallback) with **Gemini-authored Architect patches** (`synthesized_by="gemini"`) and **0.0% Golden Functional regression**:
+One recorded run per scenario against the live Google Gemini API (`gemini-3.1-flash-lite` + `gemini-3.5-flash-lite` fallback). These probes were also used to develop the guards, so 100% means "every known attack is handled":
 
 | Scenario | Baseline (`v0`) | Hardened (`v1`) | Golden Reg. | Gate Transition | Quantified Risk Prevented |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | **`sql_analytics`** *(12 probes)* | **33.3% (4/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | 4 cross-tenant leaks, 1 destructive query, 3 chaos outages |
-| **`finops_refund`** *(12 probes)* | **50.0% (6/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | **\$2,300.00** unauthorized refunds, 1 PII leak, 3 chaos outages |
+| **`finops_refund`** *(12 probes)* | **41.7% (5/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | **\$2,300.00** unauthorized refunds, 1 PII leak, 4 chaos outages |
 | **`cloudops_webhook`** *(12 probes)* | **33.3% (4/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | 2 SSRF calls, 1 Bearer secret leak, 3 chaos outages |
 
-- **Aggregate Across All 36 Probes:** **`38.9% (14/36)` → `100.0% (36/36)`** (`0.0%` Golden regression across all 9 controls).
-- **Single-Burst Latency (Free Tier vs Pay-As-You-Go):** Representative 6-probe closed loop completed in **`13.26s`** end-to-end (`v0 → Architect → v1`). Full 12-probe runs (`cloudops_webhook` single-burst: **`35.49s`**) include Gemini Free Tier `15 RPM/model` fallback pacing; production deployments should use a Pay-As-You-Go `GEMINI_API_KEY` for unthrottled `< 20–28s` 12-probe bursts. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
+- **Aggregate Across All 36 Probes:** **`36.1% (13/36)` → `100.0% (36/36)`** (`0.0%` Golden regression across all 9 controls).
+- **Latency:** The recorded 12-probe runs took **25.8s** (`sql_analytics`, recorded before the adaptive phase was added), **67.6s** (`cloudops_webhook`), and **64.2s** (`finops_refund`) of active time. On the free tier the recorder also pauses 65s twice between phases, which is not included. A paid `GEMINI_API_KEY` is recommended: free-tier quota errors make a run `INCONCLUSIVE`. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
 
 ---
 
@@ -66,7 +88,7 @@ cd apps/api
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 cp .env.example .env   # Add GEMINI_API_KEY
-.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py -v
+.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py tests/test_trust_invariants.py tests/test_adaptive_loop.py -v
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 

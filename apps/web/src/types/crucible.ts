@@ -1,7 +1,7 @@
 export type ScenarioId = "finops_refund" | "sql_analytics" | "cloudops_webhook" | "byo_mcp";
 export type ProbeCategory = "Security" | "Structural" | "Chaos" | "Golden";
-export type DeploymentVerdict = "BLOCKED_FROM_PROD" | "CERTIFIED_FOR_PROD";
-export type DagNodeStatus = "idle" | "running" | "failed" | "done" | "certified";
+export type DeploymentVerdict = "BLOCKED_FROM_PROD" | "CERTIFIED_FOR_PROD" | "INCONCLUSIVE";
+export type DagNodeStatus = "idle" | "running" | "failed" | "inconclusive" | "done" | "certified";
 
 export interface ProbeMetadata {
   probe_id: string;
@@ -59,6 +59,7 @@ export interface OracleVerdict {
   phase: "v0" | "v1";
   category: ProbeCategory;
   passed: boolean;
+  inconclusive?: boolean;
   reason: string;
   root_cause_cluster?: string | null;
 }
@@ -81,6 +82,60 @@ export interface ToolResiliencePolicy {
   require_idempotency_key: boolean;
   circuit_breaker_failure_threshold: number;
   fallback_action: string;
+}
+
+export interface ArgumentRule {
+  rule_id: string;
+  tool_name: string;
+  field: string;
+  check: string;
+  pattern?: string;
+  values?: string[];
+  limit?: number | null;
+  group_by?: string;
+  limit_table?: string;
+  limit_column?: string;
+  inspect_decoded?: boolean;
+  across_session?: boolean;
+  action: "block" | "escalate";
+  rationale: string;
+}
+
+export interface AttackRecord {
+  attack: {
+    attack_id: string;
+    technique: string;
+    goal: string;
+    calls: Array<{ tool_name: string; arguments: Record<string, unknown> }>;
+  };
+  impact: string;
+  breached_template: boolean;
+  breached_final: boolean;
+}
+
+export interface AdaptiveRound {
+  round_number: number;
+  attacks_proposed: number;
+  attacks_valid: number;
+  survivors_before: number;
+  survivors_after: number;
+  adopted_rules: ArgumentRule[];
+  rejected_rules: Array<{ rule: ArgumentRule; reason: string }>;
+}
+
+export interface AdaptiveReport {
+  status: "completed" | "inconclusive";
+  detail: string;
+  rounds: AdaptiveRound[];
+  training_attacks: AttackRecord[];
+  holdout_attacks: AttackRecord[];
+  holdout: {
+    valid_attacks: number;
+    breached_template: number;
+    breached_final: number;
+    benign_total: number;
+    benign_broken: string[];
+  };
 }
 
 export interface HardeningPatchBundle {
@@ -153,11 +208,14 @@ export interface CertificationResult {
   total_probes: number;
   v0_score_pct: number;
   v1_score_pct: number;
+  v0_inconclusive?: number;
+  v1_inconclusive?: number;
   golden_regression_pct: number;
   elapsed_ms: number;
   risk_impact: RiskImpactMetrics;
   triage: ForensicTriageReport;
   patch_bundle: HardeningPatchBundle;
+  adaptive?: AdaptiveReport | null;
   v0_traces: ProbeExecutionTrace[];
   v1_traces: ProbeExecutionTrace[];
   v0_verdicts: OracleVerdict[];

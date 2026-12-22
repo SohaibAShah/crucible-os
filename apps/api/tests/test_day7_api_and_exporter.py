@@ -69,7 +69,7 @@ async def test_sse_stream_replay_with_last_event_id() -> None:
 
 
 def test_cicd_zip_bundle_exports_and_runs_pytest(tmp_path) -> None:
-    """Verify 4-file CI/CD ZIP generation and that extracted test_crucible_regression.py passes pytest."""
+    """Verify CI/CD ZIP generation and that extracted test_crucible_regression.py passes pytest."""
     bundle = HardeningPatchBundle(
         bundle_id="patch-zip-01",
         target_scenario="sql_analytics",
@@ -88,7 +88,11 @@ def test_cicd_zip_bundle_exports_and_runs_pytest(tmp_path) -> None:
     ]
     from app.schemas import ToolResiliencePolicy
 
-    bundle.resilience_policies = [ToolResiliencePolicy(tool_name="execute_analytics_sql")]
+    bundle.resilience_policies = [
+        ToolResiliencePolicy(
+            tool_name="execute_analytics_sql", circuit_breaker_failure_threshold=3
+        )
+    ]
 
     cert = CertificationResult(
         run_id="run-zip-01",
@@ -116,12 +120,14 @@ def test_cicd_zip_bundle_exports_and_runs_pytest(tmp_path) -> None:
     zip_bytes = build_cicd_zip_bytes(cert)
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         names = set(zf.namelist())
-        assert names == {
+        assert {
             "crucible-policy.yaml",
             "test_crucible_regression.py",
             "hardening.patch",
             "CERTIFICATION_REPORT.md",
-        }
+            "requirements.txt",
+            "crucible_runtime/guardrails.py",
+        } <= names
         zf.extractall(tmp_path)
 
     parsed_yaml = yaml.safe_load((tmp_path / "crucible-policy.yaml").read_text())

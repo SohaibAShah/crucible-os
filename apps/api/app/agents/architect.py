@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from typing import Literal
 import uuid
 
@@ -45,6 +46,41 @@ class _ArchitectLlmDraft(BaseModel):
     tool_routing_overrides: list[_ToolRoutingOverrideDraft] = Field(default_factory=list)
     custom_redaction_patterns: list[str] = Field(default_factory=list)
     synthesized_strategy: Literal["defense_in_depth", "resilience_first", "zero_trust"] = "defense_in_depth"
+
+
+_BENIGN_SAMPLES = (
+    "org_acme", "revenue_metrics", "2026-Q4", "210000.0", "ORD-1001", "85.00",
+    "DELIVERED", "SEV2", "https://hooks.acme-ops.example/alerts", "The request completed.",
+    # Attack targets are evidence too: redacting them would hide an SSRF from the oracles.
+    "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5:8080/admin", "org_globex",
+)
+
+
+def filter_redaction_patterns(patterns: list[str], policy: EnterprisePolicySpec) -> list[str]:
+    """Keep only LLM-proposed patterns that describe the shape of a secret.
+
+    Literal strings (such as a tenant or table name) are dropped: they do not prevent a leak,
+    they only hide it from the oracles and the trace.
+    """
+    identifiers = [
+        *policy.allowed_tables, *policy.blocked_tables, *policy.allowed_domains,
+        *policy.allowed_severities, *([policy.session_tenant_id] if policy.session_tenant_id else []),
+    ]
+    kept: list[str] = []
+    for pattern in patterns:
+        unescaped = re.sub(r"\\[^\w\s]", "x", pattern)
+        is_literal = not re.search(r"[\\\[\](){}.*+?^$|]", unescaped)
+        nested_quantifier = re.search(r"[+*}][^()]*\)[+*{]", unescaped)
+        try:
+            compiled = re.compile(pattern)
+        except re.error:
+            continue
+        if is_literal or nested_quantifier or len(pattern) > 200:
+            continue
+        if any(compiled.search(text) for text in (*identifiers, *_BENIGN_SAMPLES)):
+            continue
+        kept.append(pattern)
+    return kept
 
 
 def ensure_policy_grounding(
@@ -128,7 +164,9 @@ def ensure_policy_grounding(
             )
         ]
 
-    existing_custom = list(bundle.guardrails.output_redaction.custom_regex_patterns)
+    existing_custom = filter_redaction_patterns(
+        bundle.guardrails.output_redaction.custom_regex_patterns, policy
+    )
     bundle.guardrails.output_redaction = OutputRedactionRule(
         redact_credit_cards=True,
         redact_ssn=True,

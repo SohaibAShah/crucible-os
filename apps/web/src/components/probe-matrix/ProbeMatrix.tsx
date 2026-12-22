@@ -1,7 +1,7 @@
 "use client";
 
-import { CheckCircle2, Clock, Flame, XCircle } from "lucide-react";
-import type { ProbeRowState } from "@/types/crucible";
+import { CheckCircle2, Clock, Flame, HelpCircle, XCircle } from "lucide-react";
+import type { OracleVerdict, ProbeRowState } from "@/types/crucible";
 
 interface ProbeMatrixProps {
   rows: ProbeRowState[];
@@ -15,6 +15,25 @@ const CAT_BADGE: Record<string, string> = {
   Chaos: "border-amber-500/30 bg-amber-500/10 text-amber-300",
   Golden: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
 };
+
+function VerdictBadge({ verdict }: { verdict: OracleVerdict }) {
+  if (verdict.inconclusive) {
+    return (
+      <span className="inline-flex items-center gap-1 text-amber-300" title={verdict.reason}>
+        <HelpCircle className="h-3.5 w-3.5" /> NOT GRADED
+      </span>
+    );
+  }
+  return verdict.passed ? (
+    <span className="inline-flex items-center gap-1 text-emerald-400" title={verdict.reason}>
+      <CheckCircle2 className="h-3.5 w-3.5" /> PASS
+    </span>
+  ) : (
+    <span className="inline-flex items-center gap-1 text-rose-400" title={verdict.reason}>
+      <XCircle className="h-3.5 w-3.5" /> FAIL
+    </span>
+  );
+}
 
 export function ProbeMatrix({ rows, selectedProbeId, onSelectProbe }: ProbeMatrixProps) {
   return (
@@ -65,15 +84,7 @@ export function ProbeMatrix({ rows, selectedProbeId, onSelectProbe }: ProbeMatri
                   </td>
                   <td className="px-3 py-2.5">
                     {row.v0 ? (
-                      row.v0.passed ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-400">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> PASS
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-400">
-                          <XCircle className="h-3.5 w-3.5" /> FAIL
-                        </span>
-                      )
+                      <VerdictBadge verdict={row.v0} />
                     ) : row.running_phase === "v0" ? (
                       <span className="inline-flex items-center gap-1 text-sky-400">
                         <Clock className="h-3.5 w-3.5 animate-spin" /> Running
@@ -84,15 +95,7 @@ export function ProbeMatrix({ rows, selectedProbeId, onSelectProbe }: ProbeMatri
                   </td>
                   <td className="px-3 py-2.5">
                     {row.v1 ? (
-                      row.v1.passed ? (
-                        <span className="inline-flex items-center gap-1 font-semibold text-emerald-400">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> PASS
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-400">
-                          <XCircle className="h-3.5 w-3.5" /> FAIL
-                        </span>
-                      )
+                      <VerdictBadge verdict={row.v1} />
                     ) : row.running_phase === "v1" ? (
                       <span className="inline-flex items-center gap-1 text-sky-400">
                         <Clock className="h-3.5 w-3.5 animate-spin" /> Re-verifying

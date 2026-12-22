@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     chaos_sla_timeout_ms: int = 800
     chaos_default_delay_ms: int = 1200
 
+    adaptive_rounds: int = 2
+    adaptive_attacks_per_round: int = 8
+    adaptive_holdout_attacks: int = 10
+
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     rate_limit_per_ip_hour: int = 15
     run_event_log_ttl_seconds: int = 900

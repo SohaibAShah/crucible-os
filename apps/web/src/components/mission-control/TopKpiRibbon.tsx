@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Download,
+  HelpCircle,
   Play,
   ShieldAlert,
   ShieldCheck,
@@ -24,9 +25,45 @@ interface TopKpiRibbonProps {
   v1ScorePct: number | null;
   goldenRegressionPct: number | null;
   elapsedMs: number | null;
+  initialGate: DeploymentVerdict | null;
   finalGate: DeploymentVerdict | null;
   riskImpact: RiskImpactMetrics | null;
   artifactsUrl: string | null;
+}
+
+const GATE_BADGES = {
+  CERTIFIED_FOR_PROD: {
+    label: "CERTIFIED FOR PROD",
+    className: "bg-emerald-500/20 text-emerald-300",
+    Icon: ShieldCheck,
+  },
+  BLOCKED_FROM_PROD: {
+    label: "BLOCKED FROM PROD",
+    className: "bg-rose-500/15 text-rose-400",
+    Icon: ShieldAlert,
+  },
+  INCONCLUSIVE: {
+    label: "INCONCLUSIVE",
+    className: "bg-amber-500/15 text-amber-300",
+    Icon: HelpCircle,
+  },
+} as const;
+
+function GateBadge({ gate, pendingLabel }: { gate: DeploymentVerdict | null; pendingLabel: string }) {
+  if (!gate) {
+    return (
+      <span className="inline-flex items-center rounded bg-slate-800 px-2 py-0.5 text-slate-400">
+        {pendingLabel}
+      </span>
+    );
+  }
+  const { label, className, Icon } = GATE_BADGES[gate];
+  return (
+    <span className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${className}`}>
+      <Icon className="h-3 w-3" />
+      {label}
+    </span>
+  );
 }
 
 export function TopKpiRibbon({
@@ -42,6 +79,7 @@ export function TopKpiRibbon({
   v1ScorePct,
   goldenRegressionPct,
   elapsedMs,
+  initialGate,
   finalGate,
   riskImpact,
   artifactsUrl,
@@ -157,21 +195,9 @@ export function TopKpiRibbon({
                 Deployment Gate
               </div>
               <div className="mt-0.5 flex items-center gap-2 text-xs font-semibold">
-                <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-rose-400">
-                  <ShieldAlert className="h-3 w-3" />
-                  BLOCKED FROM PROD
-                </span>
+                <GateBadge gate={initialGate} pendingLabel={isRunning ? "TESTING v0..." : "PENDING"} />
                 <span className="text-slate-500">→</span>
-                {finalGate === "CERTIFIED_FOR_PROD" ? (
-                  <span className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
-                    <ShieldCheck className="h-3 w-3" />
-                    CERTIFIED FOR PROD
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-slate-400">
-                    {isRunning ? "VERIFYING v1..." : "PENDING"}
-                  </span>
-                )}
+                <GateBadge gate={finalGate} pendingLabel={isRunning ? "VERIFYING v1..." : "PENDING"} />
               </div>
             </div>
           </div>

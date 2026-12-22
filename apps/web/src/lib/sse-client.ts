@@ -97,6 +97,8 @@ export function subscribeToRunStream(
     "probe.verdict",
     "triage.clustered",
     "architect.patch_compiled",
+    "adaptive.round",
+    "adaptive.completed",
     "run.certified",
     "run.error",
   ];

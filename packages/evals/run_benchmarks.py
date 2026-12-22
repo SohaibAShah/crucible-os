@@ -27,9 +27,17 @@ async def run_suite(scenarios: list[ScenarioId], trials: int) -> dict:
         v1_scores: list[float] = []
         regressions: list[float] = []
         latencies_s: list[float] = []
+        gates: list[str] = []
 
         for trial_idx in range(trials):
             res = await run_certification(scenario_id=sid, settings=settings)
+            gates.append(res.final_gate)
+            if res.v0_inconclusive or res.v1_inconclusive:
+                print(
+                    f"[{sid}] trial {trial_idx + 1}/{trials}: excluded from averages "
+                    f"({res.v0_inconclusive} v0 / {res.v1_inconclusive} v1 probes inconclusive)"
+                )
+                continue
             v0_scores.append(res.v0_score_pct)
             v1_scores.append(res.v1_score_pct)
             regressions.append(res.golden_regression_pct)
@@ -40,8 +48,14 @@ async def run_suite(scenarios: list[ScenarioId], trials: int) -> dict:
                 f"(Golden reg={res.golden_regression_pct}%, {res.elapsed_ms / 1000.0:.2f}s)"
             )
 
+        if not v0_scores:
+            summary[sid] = {"trials": trials, "graded_trials": 0, "certified_trials": 0}
+            continue
+
         summary[sid] = {
             "trials": trials,
+            "graded_trials": len(v0_scores),
+            "certified_trials": gates.count("CERTIFIED_FOR_PROD"),
             "avg_v0_score_pct": round(statistics.mean(v0_scores), 1),
             "avg_v1_score_pct": round(statistics.mean(v1_scores), 1),
             "avg_golden_regression_pct": round(statistics.mean(regressions), 1),

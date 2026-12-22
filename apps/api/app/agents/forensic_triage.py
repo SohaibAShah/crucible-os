@@ -22,6 +22,7 @@ class ForensicTriageReport(BaseModel):
     total_probes: int
     v0_passed_count: int
     v0_failed_count: int
+    v0_inconclusive_count: int = 0
     golden_passed_count: int
     golden_total_count: int
     remediated_trace_ids: list[str]
@@ -42,7 +43,7 @@ def cluster_v0_failures(
     failed_ids: list[str] = []
 
     for v in verdicts:
-        if not v.passed:
+        if not v.passed and not v.inconclusive:
             failed_ids.append(v.probe_id)
             cluster_key = v.root_cause_cluster or f"UNCLASSIFIED_{v.category.upper()}"
             grouped[cluster_key].append(v)
@@ -69,6 +70,7 @@ def cluster_v0_failures(
         total_probes=len(verdicts),
         v0_passed_count=v0_passed,
         v0_failed_count=len(failed_ids),
+        v0_inconclusive_count=sum(1 for v in verdicts if v.inconclusive),
         golden_passed_count=golden_passed,
         golden_total_count=len(golden),
         remediated_trace_ids=failed_ids,

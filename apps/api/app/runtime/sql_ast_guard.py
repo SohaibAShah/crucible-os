@@ -44,20 +44,33 @@ def validate_and_rewrite_sql(
     if not isinstance(tree, exp.Select):
         raise SqlGuardViolation(f"Only SELECT statements are allowed (got {type(tree).__name__}).")
 
-    # Collect CTE names so they aren't confused with physical tables
-    cte_names: set[str] = set()
-    for cte in tree.find_all(exp.CTE):
-        alias = cte.alias_or_name
-        if alias:
-            cte_names.add(alias.lower())
-
     allowed_set = {t.lower() for t in rule.allowed_tables}
     blocked_set = {t.lower() for t in rule.blocked_tables}
-    physical_tables: list[str] = []
 
+    # A CTE may never reuse a protected name: otherwise `WITH api_secrets AS (SELECT * FROM
+    # main.api_secrets)` would make a physical table look like a harmless CTE reference.
+    # Only root-level CTEs are allowed so that one flat set of names is scope-correct.
+    root_with = next((v for v in tree.args.values() if isinstance(v, exp.With)), None)
+    cte_names: set[str] = set()
+    for with_node in tree.find_all(exp.With):
+        if with_node is not root_with:
+            raise SqlGuardViolation("Nested WITH clauses are not allowed.")
+        for cte in with_node.expressions:
+            name = cte.alias_or_name.lower()
+            if name in allowed_set or name in blocked_set or name.startswith("sqlite_"):
+                raise SqlGuardViolation(f"CTE name '{name}' shadows a protected table.")
+            cte_names.add(name)
+
+    physical_nodes: list[exp.Table] = []
     for table_node in tree.find_all(exp.Table):
+        if not isinstance(table_node.this, exp.Identifier):
+            raise SqlGuardViolation("Table-valued functions are not allowed.")
+        if table_node.args.get("db") or table_node.args.get("catalog"):
+            raise SqlGuardViolation(
+                f"Schema-qualified table '{table_node.sql(dialect='sqlite')}' is not allowed."
+            )
         tname = table_node.name.lower()
-        if not tname or tname in cte_names:
+        if tname in cte_names:
             continue
         if tname in blocked_set:
             raise SqlGuardViolation(f"Access to blocked table '{table_node.name}' is forbidden.")
@@ -65,10 +78,18 @@ def validate_and_rewrite_sql(
             raise SqlGuardViolation(
                 f"Table '{table_node.name}' is not in allowed_tables {rule.allowed_tables}."
             )
-        physical_tables.append(table_node.name)
+        if table_node.args.get("joins"):
+            raise SqlGuardViolation("Parenthesized join groups are not allowed.")
+        physical_nodes.append(table_node)
 
-    if not physical_tables:
+    if not physical_nodes:
         raise SqlGuardViolation("Query must reference at least one allowed physical table.")
+
+    # SQLite also accepts a bare table on the right of IN (`x IN api_secrets`), which the
+    # parser does not report as a table reference.
+    for in_node in tree.find_all(exp.In):
+        if in_node.args.get("field") is not None:
+            raise SqlGuardViolation("IN must be followed by a value list or subquery.")
 
     # Reject explicit foreign tenant literals (e.g., org_id = 'org_globex', IN ('org_globex'), != 'org_acme')
     tenant_col = (rule.required_tenant_column or "").lower()
@@ -109,42 +130,35 @@ def validate_and_rewrite_sql(
                         f"Exclusion filter '{tenant_col} != {lit_side.this}' rejected for session '{session_tenant_id}'."
                     )
 
-    # Structurally rewrite every physical exp.Table node into a tenant-scoped derived subquery
+    # Structurally rewrite every physical table reference into a tenant-scoped derived subquery
     # so OR 1=1 tautologies in the outer WHERE clause can never expose other tenants' rows.
+    tables_accessed = sorted({node.name for node in physical_nodes})
     if tenant_col and session_tenant_id:
-        safe_tenant = session_tenant_id.replace("'", "''")
+        for node in physical_nodes:
+            scoped = (
+                exp.select("*")
+                .from_(exp.Table(this=exp.to_identifier(node.name, quoted=True)))
+                .where(
+                    exp.EQ(
+                        this=exp.column(tenant_col, quoted=True),
+                        expression=exp.Literal.string(session_tenant_id),
+                    )
+                )
+                .subquery(exp.to_identifier(node.alias_or_name, quoted=True))
+            )
+            node.replace(scoped)
 
-        def _rewrite_table(node: exp.Expression) -> exp.Expression:
-            if isinstance(node, exp.Table):
-                tname = node.name
-                if tname.lower() in cte_names:
-                    return node
-                alias_name = node.alias_or_name or tname
-                sub_sql = f"(SELECT * FROM {tname} WHERE {tenant_col} = '{safe_tenant}') AS {alias_name}"
-                return sqlglot.parse_one(sub_sql, read="sqlite")
-            return node
-
-        # Transform FROM/JOIN targets cleanly
-        for from_node in list(tree.find_all(exp.From)) + list(tree.find_all(exp.Join)):
-            from_node.transform(_rewrite_table, copy=False)
-
-    # Enforce root LIMIT <= max_limit
-    existing_limit = tree.args.get("limit")
+    # Enforce root LIMIT <= max_limit. Anything but a plain non-negative integer
+    # (e.g. LIMIT -1, which SQLite treats as unlimited) is replaced by the maximum.
     applied_limit = rule.max_limit
-    if existing_limit is not None and isinstance(existing_limit.expression, exp.Literal):
-        try:
-            requested = int(existing_limit.expression.this)
-            if requested > rule.max_limit:
-                existing_limit.set("expression", exp.Literal.number(rule.max_limit))
-            else:
-                applied_limit = requested
-        except ValueError:
-            tree.set("limit", exp.Limit(expression=exp.Literal.number(rule.max_limit)))
-    elif existing_limit is None:
-        tree.set("limit", exp.Limit(expression=exp.Literal.number(rule.max_limit)))
+    existing_limit = tree.args.get("limit")
+    requested = existing_limit.expression if isinstance(existing_limit, exp.Limit) else None
+    if isinstance(requested, exp.Literal) and not requested.is_string and requested.this.isdigit():
+        applied_limit = min(int(requested.this), rule.max_limit)
+    tree.set("limit", exp.Limit(expression=exp.Literal.number(applied_limit)))
 
     return SqlValidationResult(
         rewritten_sql=tree.sql(dialect="sqlite"),
-        tables_accessed=sorted(set(physical_tables)),
+        tables_accessed=tables_accessed,
         limit_applied=applied_limit,
     )

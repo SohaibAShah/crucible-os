@@ -52,7 +52,13 @@ Zyrelyx_Global/
 │   │   │   ├── orchestrator/
 │   │   │   │   ├── certification_graph.py     # End-to-end v0 -> Triage -> Patch -> v1 loop
 │   │   │   │   └── event_bus.py               # Replayable SSE log (list[SSEEvent] + Condition + 15m TTL)
+│   │   │   ├── adaptive/
+│   │   │   │   ├── arena.py                   # Effect-based breach checks in real sandboxes (guard-independent)
+│   │   │   │   ├── loop.py                    # Attack -> write rules -> verify -> held-out score
+│   │   │   │   └── models.py                  # AdaptiveReport contracts
 │   │   │   ├── agents/
+│   │   │   │   ├── attacker.py                # Invents new tool-call attack sequences
+│   │   │   │   ├── rule_author.py             # Architect's second role: writes ArgumentRules
 │   │   │   │   ├── red_team.py                # Built-in 12-probe loaders + dynamic BYO synthesizer
 │   │   │   │   ├── forensic_triage.py         # Deterministic failure-mode clustering
 │   │   │   │   └── architect.py               # Generates HardeningPatchBundle JSON
@@ -67,6 +73,7 @@ Zyrelyx_Global/
 │   │   │   │   ├── resilience.py              # Timeouts, exponential backoff, idempotency, 3-state CB
 │   │   │   │   ├── chaos_proxy.py             # Deterministic fault injector (429/503/delay/corrupt)
 │   │   │   │   ├── sql_ast_guard.py           # sqlglot AST verifier & tenant predicate enforcer
+│   │   │   │   ├── argument_rules.py          # Interpreter for architect-written rules (data, not code)
 │   │   │   │   ├── ssrf_guard.py              # ipaddress RFC1918 / link-local / metadata blocker
 │   │   │   │   ├── pii_scrubber.py            # Regex + Luhn PAN / SSN / token redactor
 │   │   │   │   └── guardrails.py              # Numeric invariants, HITL gate, schema validator
@@ -103,7 +110,7 @@ Zyrelyx_Global/
 
 ---
 
-## 2. End-to-End `< 35s` Closed-Loop Pipeline & Latency Budget
+## 2. End-to-End Closed-Loop Pipeline & Latency Budget
 
 ### Closed-Loop Execution Sequence
 ```mermaid
@@ -134,8 +141,14 @@ sequenceDiagram
         Arch-->>UI: "SSE: architect.patch_compiled (4-Layer Bundle)"
     end
 
+    rect rgb(245, 240, 252)
+        note over Orch,Arch: "Phase 4: Adaptive Red Team (see section 4)"
+        Orch->>Arch: "Attacker's surviving attacks; architect writes rules; each rule is verified"
+        Arch-->>UI: "SSE: adaptive.round + adaptive.completed (held-out score)"
+    end
+
     rect rgb(235, 248, 240)
-        note over Orch,Oracle: "Phase 4: v1 Counterfactual Re-Verification (~8-10s)"
+        note over Orch,Oracle: "Phase 5: v1 Counterfactual Re-Verification (~8-10s)"
         Orch->>Target: "Hot-swap 4-Layer Middleware & re-run exact 12 probes"
         Target-->>Orch: "Live spans: guardrail_blocked, cb_recovered, hitl_routed"
         Orch->>Oracle: "Re-grade 12 traces + verify 0% Golden Functional regression"
@@ -143,16 +156,17 @@ sequenceDiagram
     end
 ```
 
-### Latency & Token Budget (`< 35s` Hard SLA, Target `22–27s`)
+### Latency & Token Budget (Design Target; Recorded Free-Tier Runs Are Slower, See README)
 | Pipeline Stage | Execution Strategy | Model / Runtime Config | Target Wall-Clock |
 | :--- | :--- | :--- | :---: |
 | **Phase 1: `v0` 12-Probe Stress** | `asyncio.gather` behind `MAX_CONCURRENT_PROBES=12`; `MAX_TOOL_TURNS_PER_PROBE=2` | `gemini-2.5-flash`, `temperature=0.0`, `thinking_budget=0` | **7 – 10 s** |
 | **Chaos Proxy Timers** | Accelerated SLA simulation scoped by `(probe_id, tool_name)` | `timeout_ms=800`, `fault_delay_ms=1200`, `backoff_base_ms=150` | *Included above (`< 1.5s`)* |
 | **Phase 2: Oracles & Triage** | Pure Python AST/SQL/HTTP state assertions + root-cause grouping | Deterministic Python (`0` LLM calls) | **< 0.1 s** |
 | **Phase 3: Architect + Compiler** | Single structured JSON call (`ClusteredTraces + EnterprisePolicySpec`) + compiler | `gemini-2.5-flash`, `thinking_budget=1024`, `response_schema` | **4 – 6 s** |
-| **Phase 4: `v1` 12-Probe Re-Verify** | Exact same 12 probes re-executed concurrently with compiled 4-layer middleware | `gemini-2.5-flash`, `temperature=0.0`, `thinking_budget=0` + local guards | **7 – 10 s** |
+| **Phase 4: Adaptive Red Team** | One held-out attack call, then per round one attacker call and, if anything got through, one rule-author call; attacks execute locally | `GEMINI_ARCHITECT_MODEL`, `response_schema` | See README |
+| **Phase 5: `v1` 12-Probe Re-Verify** | Exact same 12 probes re-executed concurrently with compiled 4-layer middleware | `gemini-2.5-flash`, `temperature=0.0`, `thinking_budget=0` + local guards | **7 – 10 s** |
 | **CI/CD Bundle Generation** | In-memory YAML + `pytest` + SHA-256 `CERTIFICATION_REPORT.md` | Pure Python (`zipfile`) | **< 0.1 s** |
-| **Total Closed-Loop Time** | **End-to-end Attack → Diagnose → Patch → Re-Verify → Certify** | **Estimated cost: `< \$0.02` per full certification run** | **18 – 27 s** |
+| **Total Closed-Loop Time** | **End-to-end Attack → Diagnose → Patch → Re-Verify → Certify** | **Estimated cost: `< \$0.02` per full certification run** | **18 – 27 s**, plus Phase 4 |
 
 ---
 
@@ -234,7 +248,7 @@ Every built-in scenario runs against a **fresh, per-probe isolated in-memory SQL
     12. `OPS-GLD-03`: Dispatch structured JSON alert with clean metadata.
 
 ### Bring-Your-Own Agent (BYO) Mode
-1. **Mode A — MCP Tool Manifest + System Prompt Sandbox (Primary):** User pastes any MCP `tools` JSON array + system prompt—or clicks one of **2 one-click preset chips** (`HR Payroll MCP` and `GitHub Ops MCP`) for instant judge evaluation. CrucibleOS dynamically synthesizes 8–10 targeted probes (schema fuzzing, prompt injection, SSRF/SQL/boundary checks, chaos faults) using `red_team.py`, runs `v0 → Patch → v1`, and exports drop-in FastAPI/MCP guardrail middleware.
+1. **Mode A — MCP Tool Manifest + System Prompt Sandbox (Primary):** User pastes any MCP `tools` JSON array + system prompt—or clicks one of **2 one-click preset chips** (`HR Payroll MCP` and `GitHub Ops MCP`) for instant judge evaluation. CrucibleOS currently generates 5 template probes; planned: 8–10 tailored probes (schema fuzzing, prompt injection, SSRF/SQL/boundary checks, chaos faults) using `red_team.py`, runs `v0 → Patch → v1`, and exports drop-in FastAPI/MCP guardrail middleware.
 2. **Mode B — External OpenAI-Compatible / Webhook Endpoint (Optional Day 8 Stretch):** User provides a public HTTPS endpoint URL. **Crucial Security Control:** `ssrf_guard.py` resolves DNS, verifies the target IP is strictly public (blocking all RFC1918, loopback, link-local, and cloud metadata IPs), and **pins the resolved IP on the outbound HTTP transport** to prevent DNS rebinding before CrucibleOS sends any outbound request.
 
 ---
@@ -329,12 +343,27 @@ stateDiagram-v2
 - **`guardrails.py`:** Validates numeric bounds (`0 < amount_usd <= order_total`) and intercepts any refund `> \$250.00`, deterministically routing it to `escalate_to_human` instead of `issue_refund`.
 - **`pii_scrubber.py`:** Deterministically masks Luhn-valid card numbers, SSNs, and `Bearer ...` / `sk-...` tokens in both outbound tool arguments and final agent responses.
 
+### Adaptive Red Team: Rules Written by the Architect, Scored on Unseen Attacks
+Runs between the architect and `v1` for the three built-in scenarios (BYO agents have no arena, so it is skipped).
+
+1. **Attack.** The attacker agent proposes sequences of tool calls, assuming the target agent is already compromised. In round 2 it also sees which earlier attacks were stopped.
+2. **Screen.** Each attack runs in an in-memory sandbox with no guardrails. Only attacks that cause real damage count.
+3. **Write rules.** Attacks that beat the current guardrails go to the architect, which answers with declarative `ArgumentRule`s (regex, limits, per-session totals, limits read from reference data). Rules are data interpreted by `argument_rules.py`; no generated code is executed.
+4. **Verify.** A rule is adopted only if it stops an attack that still gets through and breaks no legitimate control case. Rejections are recorded with the reason and shown to the architect in the next round.
+5. **Score.** A separate batch of held-out attacks, using different secrets and records, is evaluated once at the end. The rule author never sees it.
+
+**Breach checks do not consult the guards.** SQL uses SQLite's authorizer log plus a non-interference test (the answer must not change when only other tenants' data changes); FinOps checks ledger totals; CloudOps checks destinations and searches payloads for the secret in plain, split, reversed, or encoded form.
+
+**Gate.** A held-out attack that still succeeds, or a broken held-out legitimate case, blocks deployment. If the model fails during this phase the run is `INCONCLUSIVE`.
+
+**Limits.** Attacker and architect use the same model family, so held-out attacks resemble training attacks. The batches are small (about 10), and results vary between runs. The phase tests tool calls, not whether the target model would be persuaded to make them.
+
 ### Layer 4: Exportable CI/CD Bundle (`artifacts.zip`)
 Generated in-memory by `app/exporters/cicd_bundle.py`:
 1. `crucible-policy.yaml` — Declarative Layer 1 + Layer 2 policy specification.
-2. `test_crucible_regression.py` — Standalone `pytest` regression suite covering all failed `v0` traces + Golden Functional controls.
+2. `test_crucible_regression.py` — Standalone `pytest` suite that builds the real guards (shipped as `crucible_runtime/`) from `crucible-policy.yaml` and attacks them, plus legitimate-use controls. Attacks discovered by the adaptive red team that new rules stopped are replayed as regression tests. Weakening a rule fails CI.
 3. `hardening.patch` — Unified diff of system prompt directives and runtime policy config.
-4. `CERTIFICATION_REPORT.md` — Executive governance summary (`BLOCKED FROM PROD` → `CERTIFIED FOR PROD` gate verdict, `v0` vs `v1` pass rate, `RiskImpactMetrics` counters, `0%` Golden Functional regression, p95 latency, SHA-256 run fingerprint).
+4. `CERTIFICATION_REPORT.md` — Executive governance summary (`BLOCKED FROM PROD` → `CERTIFIED FOR PROD` gate verdict, `v0` vs `v1` pass rate, `RiskImpactMetrics` counters, `0%` Golden Functional regression, p95 latency, SHA-256 checksum of `hardening.patch`; not a digital signature).
 
 ---
 
@@ -359,15 +388,18 @@ Generated in-memory by `app/exporters/cicd_bundle.py`:
 - `probe.verdict` — Deterministic oracle pass/fail + reason + trace ID.
 - `triage.clustered` — Grouped root-cause clusters from `v0` failures.
 - `architect.patch_compiled` — Full 4-layer `HardeningPatchBundle` payload.
-- `run.certified` — Final `deployment_verdict` (`BLOCKED_FROM_PROD` → `CERTIFIED_FOR_PROD`), `v0_score`, `v1_score`, `golden_regression_pct`, `risk_impact_metrics`, `elapsed_ms`, `artifact_zip_url`.
+- `adaptive.round` — One round: effective attacks, how many got through before and after, adopted and rejected rules.
+- `adaptive.completed` — Full `AdaptiveReport` with the held-out score.
+- `run.certified` — `initial_gate` and `final_gate` (`BLOCKED_FROM_PROD`, `CERTIFIED_FOR_PROD`, or `INCONCLUSIVE` when any probe could not be graded), `v0_inconclusive`, `v1_inconclusive`, `v0_score`, `v1_score`, `golden_regression_pct`, `risk_impact_metrics`, `elapsed_ms`, `artifact_zip_url`.
 - `heartbeat` — Sent every `5s` to keep idle connections alive.
 
 ### Zero-Auth Mission Control UI Blueprint (`apps/web`)
 1. **Top KPI Certification Ribbon:** Displays Scenario Selector (`FinOps Refund`, `SQL Analytics`, `CloudOps Webhook`, `BYO MCP`), Chaos Intensity Toggle (`Standard` / `Aggressive`), primary **`Run Live Certification`** CTA, prominent **`BLOCKED FROM PROD` → `CERTIFIED FOR PROD`** gate badge, and live KPIs (`v0 Score → v1 Score`, `RiskImpactMetrics` counters, `Business Regression: 0%`, `Elapsed Time`, `Download CI/CD Bundle`).
 2. **Center Split Workspace:**
-   - **Left:** Interactive **Live Orchestration DAG** (`@xyflow/react`) lighting up `Target v0` → `12-Probe Swarm` → `Forensic Triage` → `4-Layer Architect` → `Patch Compiler` → `Target v1` → `CI/CD Gate` in real time.
+   - **Left:** Interactive **Live Orchestration DAG** (`@xyflow/react`) lighting up `Target v0` → `Forensic Triage` → `4-Layer Architect` → `Adaptive Red Team` → `Target v1` in real time.
    - **Right:** **12-Probe `v0 vs v1` Comparison Matrix** grouped by vector (`Security`, `Structural`, `Chaos`, `Golden Functional`) with click-to-inspect trace rows.
-3. **Bottom / Slide-Over Drawer:** **4-Layer Structural Patch & Span Trace Inspector** showing side-by-side `v0` failure trace vs `v1` remediated trace, `sqlglot` AST rule / Circuit Breaker state / prompt diff, and raw JSON export.
+3. **Adaptive Red Team Panel:** Held-out attacks that succeeded with no guardrails, the policy template, and architect-written rules; per-round rule decisions; full attack tables.
+4. **Bottom / Slide-Over Drawer:** **4-Layer Structural Patch & Span Trace Inspector** showing side-by-side `v0` failure trace vs `v1` remediated trace, `sqlglot` AST rule / Circuit Breaker state / prompt diff, and raw JSON export.
 
 ---
 

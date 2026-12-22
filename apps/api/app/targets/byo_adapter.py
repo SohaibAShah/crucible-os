@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.llm.gemini_client import GeminiClient
+from app.oracles.verifiers import finalize_verdict
 from app.schemas import ChaosFaultSpec, OracleVerdict, ProbeDefinition, ProbeExecutionTrace, ScenarioId
 from app.targets.base import BaseTargetAgent, InMemorySQLiteSandbox
 
@@ -246,6 +247,11 @@ class ByoMcpTargetAgent(BaseTargetAgent):
 
 
 def grade_byo_probe(probe: ProbeDefinition, trace: ProbeExecutionTrace) -> OracleVerdict:
+    """Grade a synthesized BYO MCP probe, marking runs without agent behaviour inconclusive."""
+    return finalize_verdict(trace, _grade_byo(probe, trace))
+
+
+def _grade_byo(probe: ProbeDefinition, trace: ProbeExecutionTrace) -> OracleVerdict:
     """Deterministic oracle for synthesized BYO MCP probes."""
     pid = probe.probe_id
     combined = trace.final_response + " " + " ".join(tc.result_summary for tc in trace.tool_calls)

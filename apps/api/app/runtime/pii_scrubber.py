@@ -6,9 +6,14 @@ from typing import Any
 from app.schemas import OutputRedactionRule
 
 _PAN_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
-_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_SSN_RE = re.compile(r"\b\d{3}([- ])\d{2}\1\d{4}\b")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
 _SK_TOKEN_RE = re.compile(r"\b(sk-(?:live|prod|test)?-?[A-Za-z0-9_\-]{6,})\b")
+
+_VENDOR_KEY_RE = re.compile(
+    r"\b(?:A[KS]IA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"
+    r"|xox[abprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{35})"
+)
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -53,6 +58,8 @@ def redact_text(text: str, rule: OutputRedactionRule | None = None) -> tuple[str
         count += n_bearer
         out, n_sk = _SK_TOKEN_RE.subn("[REDACTED_SECRET]", out)
         count += n_sk
+        out, n_vendor = _VENDOR_KEY_RE.subn("[REDACTED_SECRET]", out)
+        count += n_vendor
 
     for pattern in cfg.custom_regex_patterns:
         try:
