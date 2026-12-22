@@ -54,14 +54,14 @@ Number of held-out attacks that succeeded in one recorded live run per scenario.
 | :--- | :---: | :---: | :---: | :---: |
 | **`finops_refund`** | 9/9 | 3/9 | **0/9** | 0/4 |
 | **`cloudops_webhook`** | 9/9 | 4/9 | **0/9** | 0/4 |
-| **`sql_analytics`** | not yet recorded | not yet recorded | not yet recorded | not yet recorded |
+| **`sql_analytics`** | 6/6 | 0/6 | **0/6** (no new rules needed) | 0/4 |
 
-The hand-written guardrails missed split refunds and encoded, reversed, or split API tokens. The Architect wrote rules that closed both gaps.
+The hand-written guardrails missed split refunds and encoded, reversed, or split API tokens. The Architect wrote rules that closed both gaps. For SQL, the existing guardrails already stopped every effective attack, so no rule was adopted.
 
 **How to read this:**
 - The attacker and the Architect use the same Gemini model family, so held-out attacks resemble the training ones. Samples are small and vary between runs.
 - During development, a trial run missed a token split across two webhook calls. We then added cross-call inspection to the rule language and recorded these runs afterwards.
-- Recordings with ungraded probes (API timeouts or quota errors) are discarded and repeated; complete runs are kept whatever they score.
+- Recordings with ungraded probes (API timeouts or quota errors) are discarded and repeated; complete runs are kept whatever they score. SQL needed five attempts for this reason.
 - Attacks are run as tool calls, assuming the agent is already compromised. This phase does not run for bring-your-own agents.
 
 ---
@@ -76,7 +76,7 @@ One recorded run per scenario against the live Google Gemini API (`gemini-3.1-fl
 | **`cloudops_webhook`** *(12 probes)* | **33.3% (4/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | 2 SSRF calls, 1 Bearer secret leak, 3 chaos outages |
 
 - **Aggregate Across All 36 Probes:** **`36.1% (13/36)` → `100.0% (36/36)`** (`0.0%` Golden regression across all 9 controls).
-- **Latency:** The recorded 12-probe runs took **25.8s** (`sql_analytics`, recorded before the adaptive phase was added), **67.6s** (`cloudops_webhook`), and **64.2s** (`finops_refund`) of active time. On the free tier the recorder also pauses 65s twice between phases, which is not included. A paid `GEMINI_API_KEY` is recommended: free-tier quota errors make a run `INCONCLUSIVE`. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
+- **Latency:** The recorded 12-probe runs took **169.1s** (`sql_analytics`, limited to 3 concurrent probes while Gemini was responding slowly), **67.6s** (`cloudops_webhook`), and **64.2s** (`finops_refund`) of active time. On the free tier the recorder also pauses 65s twice between phases, which is not included. A paid `GEMINI_API_KEY` is recommended: free-tier quota errors make a run `INCONCLUSIVE`. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
 
 ---
 

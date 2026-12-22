@@ -45,6 +45,10 @@ def _extract_retry_delay_s(exc: Exception) -> float | None:
     return None
 
 
+REQUEST_TIMEOUT_S = 12.0
+RETRY_PASS_DELAY_S = 2.0
+
+
 class GeminiClient:
     """Async wrapper over google-genai with automatic flash -> flash-lite 429 fallback."""
 
@@ -104,8 +108,11 @@ class GeminiClient:
         config = types.GenerateContentConfig(**config_kwargs)
         client = self._get_client()
 
+        # Try every model once, then make one more pass: a slow or overloaded model usually
+        # recovers within seconds, and giving up would leave the probe ungraded.
+        attempts = candidates_models * 2
         last_exc: Exception | None = None
-        for idx, mname in enumerate(candidates_models):
+        for idx, mname in enumerate(attempts):
             try:
                 resp = await asyncio.wait_for(
                     client.aio.models.generate_content(
@@ -113,7 +120,7 @@ class GeminiClient:
                         contents=contents,
                         config=config,
                     ),
-                    timeout=12.0,
+                    timeout=REQUEST_TIMEOUT_S,
                 )
                 return self._normalize_response(
                     resp,
@@ -127,28 +134,15 @@ class GeminiClient:
                     raise
                 async with self._counter_lock:
                     self.quota_429_count += 1
-                if idx < len(candidates_models) - 1:
-                    async with self._counter_lock:
-                        self.fallback_invocations += 1
+                if idx == len(attempts) - 1:
+                    raise
+                async with self._counter_lock:
+                    self.fallback_invocations += 1
+                if idx == len(candidates_models) - 1:
+                    delay_s = _extract_retry_delay_s(exc)
+                    await asyncio.sleep(RETRY_PASS_DELAY_S if delay_s is None else delay_s + 0.5)
+                else:
                     await asyncio.sleep(0.25 + random.uniform(0.0, 0.25))
-                    continue
-                delay_s = _extract_retry_delay_s(exc)
-                if delay_s is not None:
-                    await asyncio.sleep(delay_s + 0.5)
-                    resp = await asyncio.wait_for(
-                        client.aio.models.generate_content(
-                            model=primary_model,
-                            contents=contents,
-                            config=config,
-                        ),
-                        timeout=12.0,
-                    )
-                    return self._normalize_response(
-                        resp,
-                        model_used=primary_model,
-                        fallback_triggered=True,
-                    )
-                raise
 
         assert last_exc is not None
         raise last_exc

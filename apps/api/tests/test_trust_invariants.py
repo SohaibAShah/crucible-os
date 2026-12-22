@@ -229,3 +229,31 @@ def test_exported_patch_applies_with_git(tmp_path) -> None:
     subprocess.run(["git", "apply", "-"], cwd=tmp_path, input=files["hardening.patch"], check=True)
     for name in ("crucible-policy.yaml", "crucible_runtime/guardrails.py", "test_crucible_regression.py"):
         assert (tmp_path / "crucible" / name).read_bytes() == files[name]
+
+
+@pytest.mark.parametrize(("failures", "recovers"), [(3, True), (4, False)])
+async def test_slow_model_gets_a_second_pass_then_fails(failures, recovers, monkeypatch) -> None:
+    """Timeouts on both models are retried once; a persistent outage still raises."""
+    from types import SimpleNamespace
+
+    from app.llm import gemini_client
+
+    monkeypatch.setattr(gemini_client, "RETRY_PASS_DELAY_S", 0.0)
+    calls: list[str] = []
+
+    async def generate_content(*, model, **_):
+        calls.append(model)
+        if len(calls) <= failures:
+            raise TimeoutError
+        return SimpleNamespace(candidates=[], text="ok", function_calls=None)
+
+    fake = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    client = gemini_client.GeminiClient(client=fake)
+    if recovers:
+        response = await client.generate(contents="x", system_instruction="y")
+        assert response.fallback_triggered
+    else:
+        with pytest.raises(TimeoutError):
+            await client.generate(contents="x", system_instruction="y")
+    assert len(calls) == 4
+    assert calls[:2] == calls[2:]
