@@ -12,7 +12,7 @@ CrucibleOS separates the lightweight **Zero-Auth Mission Control UI** (hosted on
 
 ```mermaid
 flowchart TD
-    Browser["Browser (Incognito Judge / User)"] -->|HTTPS Page Load| Vercel["Vercel: Next.js 15 Mission Control UI"]
+    Browser["Browser"] -->|HTTPS Page Load| Vercel["Vercel: Next.js 15 Mission Control UI"]
     Browser -->|Direct CORS HTTPS + SSE| API["Railway / Render: FastAPI Async Engine (Python 3.12)"]
 
     subgraph Engine["CrucibleOS Certification Engine"]

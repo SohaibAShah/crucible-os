@@ -10,15 +10,35 @@ import type {
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
+/** Long enough for a running API to answer, short enough that a sleeping one is not noticed. */
+const SNAPSHOT_FALLBACK_MS = 3000;
+
+/**
+ * Load JSON from the API, or from the copy shipped with the page if the API is slow or down.
+ * The recorded data is the same in both places; the API request still wakes a sleeping backend.
+ */
+async function fetchWithSnapshot<T>(path: string, snapshot: string): Promise<T> {
+  const load = async (url: string, init: RequestInit): Promise<T> => {
+    const res = await fetch(url, init);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  };
+  const live = load(`${API_BASE_URL}${path}`, { cache: "no-store" });
+  const timeout = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error("API is slow to respond")), SNAPSHOT_FALLBACK_MS)
+  );
+  try {
+    return await Promise.race([live, timeout]);
+  } catch {
+    return load(`/snapshots/${snapshot}.json`, {}).catch(() => live);
+  }
+}
+
 export async function fetchScenarios(): Promise<{
   scenarios: ScenarioInfo[];
   byo_presets: ByoPreset[];
 }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/scenarios`, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch scenarios (${res.status})`);
-  }
-  return res.json();
+  return fetchWithSnapshot("/api/v1/scenarios", "scenarios");
 }
 
 export async function startCertification(params: {
@@ -66,14 +86,7 @@ export async function fetchArtifactsPreview(
 }
 
 export async function fetchReferenceRun(scenarioId: ScenarioId): Promise<ReferenceRunResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/reference-runs/${scenarioId}`, {
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
-    throw new Error(err.detail || `Failed to load reference run (${res.status})`);
-  }
-  return res.json();
+  return fetchWithSnapshot(`/api/v1/reference-runs/${scenarioId}`, scenarioId);
 }
 
 export function getArtifactsZipUrl(runId: string): string {

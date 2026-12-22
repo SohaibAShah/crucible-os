@@ -1,6 +1,8 @@
 """Offline tests for Gemini pacing, daily-quota handling, and the live-run queue."""
 
 import asyncio
+import importlib.util
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -233,3 +235,36 @@ async def test_api_refuses_live_runs_without_daily_quota(api) -> None:
     response = await _start(api)
     assert response.status_code == 503
     assert "reference runs still work" in response.json()["detail"]
+
+
+# --- Hosting --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "expected"),
+    [
+        ("", "203.0.113.9", "10.0.0.1"),  # header ignored unless the host is configured to set it
+        ("CF-Connecting-IP", "203.0.113.9", "203.0.113.9"),
+        ("CF-Connecting-IP", "not-an-ip", "10.0.0.1"),
+        ("CF-Connecting-IP", "", "10.0.0.1"),
+        ("CF-Connecting-IP", "2001:db8:1:2:3::4", "2001:db8:1:2::/64"),
+    ],
+)
+def test_visitor_address_behind_a_proxy(monkeypatch, header, value, expected) -> None:
+    monkeypatch.setattr(routes, "_settings", Settings(client_ip_header=header))
+    request = SimpleNamespace(
+        headers=httpx.Headers({"CF-Connecting-IP": value}), client=SimpleNamespace(host="10.0.0.1")
+    )
+    assert routes._client_ip(request) == expected
+
+
+async def test_web_snapshots_match_the_api() -> None:
+    root = Path(__file__).resolve().parents[3]
+    spec = importlib.util.spec_from_file_location(
+        "export_web_snapshots", root / "packages" / "evals" / "export_web_snapshots.py"
+    )
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    for name, text in (await exporter.build_snapshots()).items():
+        shipped = (exporter.SNAPSHOT_DIR / name).read_text(encoding="utf-8")
+        assert shipped == text, f"{name} is stale; run packages/evals/export_web_snapshots.py"

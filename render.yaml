@@ -1,0 +1,20 @@
+# Render Blueprint for the CrucibleOS API. The web app is deployed separately on Vercel.
+services:
+  - type: web
+    name: crucibleos-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./apps/api/Dockerfile
+    dockerContext: ./apps/api
+    healthCheckPath: /healthz
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false # entered in the Render dashboard, never stored in the repo
+      - key: ALLOWED_ORIGINS
+        sync: false # the web app's address, e.g. https://your-app.vercel.app
+      - key: CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      - key: MAX_CONCURRENT_PROBES
+        value: "4" # the free plan has 0.1 CPU; more at once causes slow calls and wasted retries
+      - key: GEMINI_RPM_PER_MODEL
+        value: "14" # set to 0 on a paid Gemini key

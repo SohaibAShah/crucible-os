@@ -114,7 +114,21 @@ npm run dev
 
 ---
 
+## Deployment
+The API runs on Render ([`render.yaml`](render.yaml)) and the web app on Vercel.
+
+1. **API on Render:** New → Blueprint → select this repository. Enter `GEMINI_API_KEY`, and `https://example.com` for `ALLOWED_ORIGINS` for now. Wait until `https://<your-api>.onrender.com/healthz` shows `"gemini_configured":true`.
+2. **Web on Vercel:** Add New Project → select this repository → set **Root Directory** to `apps/web` → add `NEXT_PUBLIC_API_BASE_URL` = `https://<your-api>.onrender.com` → Deploy. This value is built into the page, so redeploy if it changes.
+3. **Connect them:** set `ALLOWED_ORIGINS` on Render to the Vercel address, with `https://` and no trailing slash.
+
+Keep the API at one instance and one worker. Render's free plan sleeps after 15 idle minutes and takes about a minute to wake; until then the page shows recorded runs shipped with it (`apps/web/public/snapshots`). On Railway, use `apps/api` as the root directory and set `CLIENT_IP_HEADER=X-Real-IP`.
+
+---
+
 ## Third-Party & Open-Source Disclosures
 Built cleanly during the December 2026 Zyrelyx Global AI Hackathon window using:
 - **Backend:** FastAPI, Uvicorn, Pydantic v2, `google-genai` (Google Gemini API), `sqlglot`, PyYAML, `httpx`, `pytest`.
 - **Frontend:** Next.js 15, React, TypeScript, Tailwind CSS, `@xyflow/react`, `lucide-react`.
+
+## License
+[MIT](LICENSE)

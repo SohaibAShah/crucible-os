@@ -1,4 +1,4 @@
-"""Record authentic live 12-probe CertificationResult snapshots for zero-quota judge inspection."""
+"""Record authentic live 12-probe CertificationResult snapshots that can be viewed without using any quota."""
 
 import asyncio
 from pathlib import Path

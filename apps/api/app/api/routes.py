@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from ipaddress import IPv6Address, ip_address, ip_network
 from pathlib import Path
 import time
 from typing import Any, Literal
@@ -72,6 +73,22 @@ async def _is_abandoned(log: ReplayableRunEventLog) -> bool:
     if log.subscriber_count == 0:
         await asyncio.sleep(_ABANDONED_GRACE_S)
     return log.subscriber_count == 0
+
+
+def _client_ip(request: Request) -> str:
+    """The visitor's address, read from the hosting proxy's header when one is configured."""
+    if _settings.client_ip_header:
+        candidate = request.headers.get(_settings.client_ip_header, "").strip()
+        try:
+            address = ip_address(candidate)
+        except ValueError:
+            pass
+        else:
+            # One visitor usually controls a whole IPv6 /64, so count it as a single address.
+            if isinstance(address, IPv6Address):
+                return str(ip_network((address, 64), strict=False))
+            return str(address)
+    return request.client.host if request.client else "unknown"
 
 
 def _check_rate_limit(client_ip: str) -> None:
@@ -167,8 +184,7 @@ async def start_certification(
             status_code=503,
             detail="Several live runs are already waiting. Try again in a few minutes, or view a reference run.",
         )
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    _check_rate_limit(_client_ip(request))
 
     run_id = f"run-{uuid.uuid4().hex[:10]}"
     log = event_registry.create_run(run_id)
@@ -280,7 +296,7 @@ async def download_artifacts_zip(run_id: str) -> Response:
 async def get_reference_run(
     scenario_id: Literal["finops_refund", "sql_analytics", "cloudops_webhook"],
 ) -> dict[str, Any]:
-    """Return a real recorded CertificationResult snapshot for zero-quota judge inspection."""
+    """Return a real recorded CertificationResult snapshot that can be viewed without using any quota."""
     ref_path = _REFERENCE_DIR / f"{scenario_id}.json"
     if not ref_path.is_file():
         raise HTTPException(
