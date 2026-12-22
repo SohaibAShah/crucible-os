@@ -48,9 +48,11 @@ Zyrelyx_Global/
 │   │   │   ├── config.py                      # Env settings, latency budgets, Gemini model IDs
 │   │   │   ├── schemas.py                     # EnterprisePolicySpec, HardeningPatchBundle, SSEEvent, Traces
 │   │   │   ├── llm/
+│   │   │   │   ├── pacer.py                   # Per-model rate limiting + daily-quota tracking
 │   │   │   │   └── gemini_client.py           # Async google-genai wrapper (temp=0.0) + flash-lite fallback
 │   │   │   ├── orchestrator/
 │   │   │   │   ├── certification_graph.py     # End-to-end v0 -> Triage -> Patch -> v1 loop
+│   │   │   │   ├── run_queue.py               # One live run at a time, first come first served
 │   │   │   │   └── event_bus.py               # Replayable SSE log (list[SSEEvent] + Condition + 15m TTL)
 │   │   │   ├── adaptive/
 │   │   │   │   ├── arena.py                   # Effect-based breach checks in real sandboxes (guard-independent)
@@ -380,6 +382,8 @@ Generated in-memory by `app/exporters/cicd_bundle.py`:
 | `GET /api/v1/reference-runs/{scenario_id}` | Returns pre-recorded verified trace for instant inspection | Static JSON snapshot (clearly badged `VERIFIED REFERENCE RUN`) |
 
 ### SSE Event Types
+- `run.queued`: Position in the live-run queue (1 means next).
+- `run.waiting`: The run is pausing about `wait_s` seconds to stay within Gemini's per-minute limit.
 - `run.started` — Run ID, scenario metadata, total probe count (`12`).
 - `dag.node_state` — Updates live `@xyflow/react` node status (`idle` / `running` / `failed` / `hardened` / `certified`).
 - `probe.started` — Probe ID, phase (`v0` or `v1`), category (`Security`, `Structural`, `Chaos`, `Golden`).

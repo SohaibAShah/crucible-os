@@ -13,7 +13,8 @@ from app.schemas import ArgumentRule
 
 _RULE_LANGUAGE = """Rule language (each rule checks one tool argument before the call runs):
 - deny_regex: block if `pattern` is found in `field`. Case-insensitive. With inspect_decoded=true the
-  engine also searches base64-, hex-, URL-decoded, reversed, and re-joined (split values) readings.
+  engine also searches base64-, hex-, URL-decoded, character-code, reversed, whitespace-stripped,
+  and re-joined (split values) readings.
   With across_session=true it also joins the value to earlier calls in the session, which catches
   data smuggled out in pieces over several calls.
 - require_regex: block unless `pattern` is found in `field`.

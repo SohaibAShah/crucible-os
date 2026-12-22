@@ -15,7 +15,10 @@ from app.agents.red_team import get_probes_for_scenario
 from app.config import get_settings
 from app.exporters.cicd_bundle import build_cicd_bundle_files, build_cicd_zip_bytes
 from app.orchestrator.certification_graph import CertificationResult, run_certification
-from app.orchestrator.event_bus import RunEventRegistry
+from app.llm.gemini_client import GeminiClient
+from app.llm.pacer import DailyQuotaExhausted, quota_message
+from app.orchestrator.event_bus import ReplayableRunEventLog, RunEventRegistry
+from app.orchestrator.run_queue import RunQueue
 from app.schemas import ScenarioId
 from app.targets.byo_adapter import BYO_MCP_PRESETS, ByoMcpConfig
 
@@ -23,9 +26,12 @@ router = APIRouter()
 
 _settings = get_settings()
 event_registry = RunEventRegistry(ttl_seconds=_settings.run_event_log_ttl_seconds)
+run_queue = RunQueue(_settings.max_concurrent_runs, _settings.max_queued_runs)
 _results_store: dict[str, tuple[float, CertificationResult]] = {}
 _background_tasks: set[asyncio.Task[Any]] = set()
 _ip_requests: dict[str, list[float]] = defaultdict(list)
+# Longer than the browser's EventSource reconnect delay, so a brief drop does not lose a place.
+_ABANDONED_GRACE_S = 5.0
 _REFERENCE_DIR = Path(__file__).resolve().parent.parent / "data" / "reference_runs"
 
 
@@ -51,6 +57,21 @@ def _get_result_or_reference(run_id: str) -> CertificationResult | None:
             except Exception:
                 continue
     return None
+
+
+def _describe_failure(exc: Exception) -> str:
+    if isinstance(exc, DailyQuotaExhausted):
+        return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "The run took too long and was stopped. Try again, or view a reference run."
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _is_abandoned(log: ReplayableRunEventLog) -> bool:
+    """Whether nobody is watching a run that has just reached the front of the queue."""
+    if log.subscriber_count == 0:
+        await asyncio.sleep(_ABANDONED_GRACE_S)
+    return log.subscriber_count == 0
 
 
 def _check_rate_limit(client_ip: str) -> None:
@@ -137,29 +158,42 @@ async def start_certification(
     request: Request,
 ) -> dict[str, str]:
     """Start an asynchronous closed-loop certification run."""
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
-
     if req.scenario_id == "byo_mcp" and req.byo_config is None:
         raise HTTPException(status_code=400, detail="byo_config is required for byo_mcp.")
+    if GeminiClient(settings=_settings).daily_quota_exhausted:
+        raise HTTPException(status_code=503, detail=quota_message())
+    if run_queue.is_full:
+        raise HTTPException(
+            status_code=503,
+            detail="Several live runs are already waiting. Try again in a few minutes, or view a reference run.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(client_ip)
 
     run_id = f"run-{uuid.uuid4().hex[:10]}"
     log = event_registry.create_run(run_id)
 
+    async def _report_position(position: int) -> None:
+        await log.publish("run.queued", {"position": position})
+
     async def _runner() -> None:
         try:
-            res = await run_certification(
-                scenario_id=req.scenario_id,
-                chaos_level=req.chaos_level,
-                run_id=run_id,
-                event_log=log,
-                byo_config=req.byo_config,
-                settings=_settings,
-            )
-            _evict_expired_results()
-            _results_store[run_id] = (time.monotonic(), res)
+            async with run_queue.slot(run_id, _report_position) as waited:
+                if waited and await _is_abandoned(log):
+                    raise RuntimeError("skipped because nobody was watching when its turn came")
+                async with asyncio.timeout(_settings.run_timeout_seconds):
+                    res = await run_certification(
+                        scenario_id=req.scenario_id,
+                        chaos_level=req.chaos_level,
+                        run_id=run_id,
+                        event_log=log,
+                        byo_config=req.byo_config,
+                        settings=_settings,
+                    )
+                _evict_expired_results()
+                _results_store[run_id] = (time.monotonic(), res)
         except Exception as exc:
-            await log.publish("run.error", {"run_id": run_id, "error": f"{type(exc).__name__}: {exc}"})
+            await log.publish("run.error", {"run_id": run_id, "error": _describe_failure(exc)})
             await log.close()
 
     task = asyncio.create_task(_runner())

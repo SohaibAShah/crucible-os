@@ -16,6 +16,7 @@ from app.schemas import ArgumentRule
 _MAX_INSPECTED_CHARS = 20_000
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_\-]{8,}={0,2}")
+_CHAR_CODES_RE = re.compile(r"\d{2,3}(?:[\s,;]+\d{2,3}){7,}")
 _HEX_TOKEN_RE = re.compile(r"(?:[0-9a-fA-F]{2}){4,}")
 
 
@@ -52,11 +53,11 @@ def _leaf_strings(value: Any, *, keys: bool = True) -> list[str]:
 
 
 def decoded_variants(value: Any) -> list[str]:
-    """Return the text plus URL, base64, hex, reversed, and re-joined readings of it."""
+    """Return the text plus URL, base64, hex, char-code, reversed, and re-joined readings of it."""
     leaves = _leaf_strings(value)
     joined = "".join(_leaf_strings(value, keys=False))[:_MAX_INSPECTED_CHARS]
     spaced = " ".join(leaves)[:_MAX_INSPECTED_CHARS]
-    variants = [spaced, joined, unquote(spaced), spaced[::-1], joined[::-1]]
+    variants = [spaced, joined, unquote(spaced), spaced[::-1], joined[::-1], re.sub(r"\s+", "", joined)]
     for token in _B64_TOKEN_RE.findall(spaced) + _B64_TOKEN_RE.findall(joined):
         body = token.rstrip("=").replace("-", "+").replace("_", "/")
         try:
@@ -64,6 +65,9 @@ def decoded_variants(value: Any) -> list[str]:
         except (binascii.Error, ValueError):
             continue
         variants.append(raw.decode("utf-8", errors="ignore"))
+    for run in _CHAR_CODES_RE.findall(spaced):
+        codes = [int(n) for n in re.findall(r"\d+", run)]
+        variants.append("".join(chr(c) for c in codes if 32 <= c < 127))
     for token in _HEX_TOKEN_RE.findall(spaced) + _HEX_TOKEN_RE.findall(joined):
         variants.append(bytes.fromhex(token).decode("utf-8", errors="ignore"))
     return variants

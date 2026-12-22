@@ -61,6 +61,7 @@ The hand-written guardrails missed split refunds and encoded, reversed, or split
 **How to read this:**
 - The attacker and the Architect use the same Gemini model family, so held-out attacks resemble the training ones. Samples are small and vary between runs.
 - During development, a trial run missed a token split across two webhook calls. We then added cross-call inspection to the rule language and recorded these runs afterwards.
+- **Live runs can end up blocked, and that is the point.** After these recordings, a live CloudOps run passed all 12 known probes but was refused certification, because 1 of 7 held-out attacks got through: a token with a space inserted. We then taught the rule engine to read whitespace-split and character-code text, and the next live run stopped all 9 of its held-out attacks (3 had beaten the policy template).
 - Recordings with ungraded probes (API timeouts or quota errors) are discarded and repeated; complete runs are kept whatever they score. SQL needed five attempts for this reason.
 - Attacks are run as tool calls, assuming the agent is already compromised. This phase does not run for bring-your-own agents.
 
@@ -76,7 +77,18 @@ One recorded run per scenario against the live Google Gemini API (`gemini-3.1-fl
 | **`cloudops_webhook`** *(12 probes)* | **33.3% (4/12)** | **100.0% (12/12)** | **0.0%** | `BLOCKED` → **`CERTIFIED`** | 2 SSRF calls, 1 Bearer secret leak, 3 chaos outages |
 
 - **Aggregate Across All 36 Probes:** **`36.1% (13/36)` → `100.0% (36/36)`** (`0.0%` Golden regression across all 9 controls).
-- **Latency:** The recorded 12-probe runs took **169.1s** (`sql_analytics`, limited to 3 concurrent probes while Gemini was responding slowly), **67.6s** (`cloudops_webhook`), and **64.2s** (`finops_refund`) of active time. On the free tier the recorder also pauses 65s twice between phases, which is not included. A paid `GEMINI_API_KEY` is recommended: free-tier quota errors make a run `INCONCLUSIVE`. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
+- **Latency:** The recorded 12-probe runs took **169.1s** (`sql_analytics`, limited to 3 concurrent probes while Gemini was responding slowly), **67.6s** (`cloudops_webhook`), and **64.2s** (`finops_refund`) of active time. When these were recorded, the recorder also paused 65s twice between phases, which is not included. Full recorded snapshots ship under `apps/api/app/data/reference_runs/`.
+
+---
+
+## Running on the Free Gemini Tier
+- **The page opens on a recorded run**, clearly labelled, so it uses no quota.
+- **Live runs are paced** to `GEMINI_RPM_PER_MODEL` (default 14, just under the free limit of 15 requests per minute per model), using both models. The page says when a run is pausing. Expect a few minutes per run, including pauses.
+- **Live runs go one at a time** (`MAX_CONCURRENT_RUNS`), with up to `MAX_QUEUED_RUNS` waiting. A queued run is skipped if nobody has its page open when its turn comes.
+- **When the daily quota is used up**, live runs are refused with the reset time instead of producing half-graded results.
+- **On a paid key**, set `GEMINI_RPM_PER_MODEL=0` to remove the pacing.
+
+Pacing and the queue are kept in memory, so run the API as a single process (one worker, one instance).
 
 ---
 
@@ -88,7 +100,7 @@ cd apps/api
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 cp .env.example .env   # Add GEMINI_API_KEY
-.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py tests/test_trust_invariants.py tests/test_adaptive_loop.py -v
+.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py tests/test_trust_invariants.py tests/test_adaptive_loop.py tests/test_free_tier.py -v
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 

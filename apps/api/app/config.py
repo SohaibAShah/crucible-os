@@ -38,7 +38,13 @@ class Settings(BaseSettings):
     gemini_overflow_model: str = ""
     gemini_architect_model: str = "gemini-3.1-flash-lite"
 
+    # Free tier allows 15 requests/minute per model; stay just under it. Set 0 on a paid key.
+    gemini_rpm_per_model: int = 14
+
     max_concurrent_probes: int = 12
+    max_concurrent_runs: int = 1
+    max_queued_runs: int = 5
+    run_timeout_seconds: int = 900
     max_tool_turns_per_probe: int = 2
     chaos_sla_timeout_ms: int = 800
     chaos_default_delay_ms: int = 1200

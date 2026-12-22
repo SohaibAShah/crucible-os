@@ -47,6 +47,10 @@ function gateNodeState(gate: DeploymentVerdict): DagNodeStatus {
   return gate === "INCONCLUSIVE" ? "inconclusive" : "failed";
 }
 
+const DEFAULT_SCENARIO: ScenarioId = "cloudops_webhook";
+const LIVE_RUN_NOTE =
+  "Live run in progress. This usually takes a few minutes, because requests are paced to Gemini's rate limit.";
+
 function adaptiveNodeState(report?: AdaptiveReport | null): DagNodeStatus {
   if (!report) return "idle";
   if (report.status !== "completed") return "inconclusive";
@@ -74,6 +78,8 @@ function summarizeSseEvent(eventType: string, p: Record<string, unknown>): strin
   if (eventType === "architect.patch_compiled") {
     return `bundle=${p.bundle_id} by=${p.synthesized_by || "gemini"}`;
   }
+  if (eventType === "run.queued") return `position=${p.position}`;
+  if (eventType === "run.waiting") return `rate limit pause ~${p.wait_s}s`;
   if (eventType === "adaptive.round") {
     return `round=${p.round_number} got_through=${p.survivors_before} -> ${p.survivors_after}`;
   }
@@ -90,11 +96,12 @@ function summarizeSseEvent(eventType: string, p: Record<string, unknown>): strin
 export default function MissionControlPage() {
   const [scenarios, setScenarios] = useState<ScenarioInfo[]>([]);
   const [byoPresets, setByoPresets] = useState<ByoPreset[]>([]);
-  const [scenarioId, setScenarioId] = useState<ScenarioId>("sql_analytics");
+  const [scenarioId, setScenarioId] = useState<ScenarioId>(DEFAULT_SCENARIO);
   const [chaosLevel, setChaosLevel] = useState<"standard" | "aggressive">("standard");
 
   const [isRunning, setIsRunning] = useState(false);
   const [isReferenceMode, setIsReferenceMode] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [nodeStates, setNodeStates] = useState<Record<string, DagNodeStatus>>(INITIAL_NODES);
@@ -120,6 +127,8 @@ export default function MissionControlPage() {
   const [fullResult, setFullResult] = useState<CertificationResult | null>(null);
 
   const esRef = useRef<EventSource | null>(null);
+  // Incremented whenever the view changes, so a slow reference load cannot overwrite a newer view.
+  const viewRef = useRef(0);
 
   const seedEmptyMatrix = useCallback((sid: ScenarioId, list: ScenarioInfo[]) => {
     const info = list.find((s) => s.scenario_id === sid);
@@ -145,6 +154,7 @@ export default function MissionControlPage() {
 
   const resetRunState = useCallback(() => {
     setErrorBanner(null);
+    setLiveStatus(null);
     setNodeStates(INITIAL_NODES);
     setV0ScorePct(null);
     setV1ScorePct(null);
@@ -164,12 +174,86 @@ export default function MissionControlPage() {
     setAdaptiveReport(null);
   }, []);
 
+  const loadReference = useCallback(async (sid: ScenarioId) => {
+    const view = ++viewRef.current;
+    esRef.current?.close();
+    setIsRunning(false);
+    resetRunState();
+    try {
+      const ref = await fetchReferenceRun(sid);
+      if (view !== viewRef.current) return;
+      const full = ref.full_result;
+      setIsReferenceMode(true);
+      setNodeStates({
+        target_v0: gateNodeState(full.initial_gate),
+        forensic_triage: "done",
+        architect: "done",
+        adaptive: adaptiveNodeState(full.adaptive),
+        target_v1: gateNodeState(full.final_gate),
+      });
+      setV0ScorePct(full.v0_score_pct);
+      setV1ScorePct(full.v1_score_pct);
+      setGoldenRegressionPct(full.golden_regression_pct);
+      setElapsedMs(full.elapsed_ms);
+      setInitialGate(full.initial_gate);
+      setFinalGate(full.final_gate);
+      setNotGraded((full.v0_inconclusive ?? 0) + (full.v1_inconclusive ?? 0));
+      setRiskImpact(full.risk_impact);
+      setTriage(full.triage);
+      setPatchBundle(full.patch_bundle);
+      setAdaptiveRounds(full.adaptive?.rounds ?? []);
+      setAdaptiveReport(full.adaptive ?? null);
+      setFullResult(full);
+      setArtifactsUrl(getArtifactsZipUrl(full.run_id));
+
+      const v0Map = Object.fromEntries(full.v0_verdicts.map((v) => [v.probe_id, v]));
+      const v1Map = Object.fromEntries(full.v1_verdicts.map((v) => [v.probe_id, v]));
+      const v0TrMap = Object.fromEntries(full.v0_traces.map((t) => [t.probe_id, t]));
+      const v1TrMap = Object.fromEntries(full.v1_traces.map((t) => [t.probe_id, t]));
+
+      const rows: Record<string, ProbeRowState> = {};
+      for (const p of ref.probes) {
+        const tr0 = v0TrMap[p.probe_id];
+        const tr1 = v1TrMap[p.probe_id];
+        const chaosEvs = Array.from(
+          new Set([
+            ...(tr0?.tool_calls.flatMap((tc) => tc.chaos_events) || []),
+            ...(tr1?.tool_calls.flatMap((tc) => tc.chaos_events) || []),
+          ])
+        );
+        rows[p.probe_id] = {
+          probe_id: p.probe_id,
+          category: p.category,
+          title: p.title,
+          v0_tools: tr0?.tool_calls.length || 0,
+          v1_tools: tr1?.tool_calls.length || 0,
+          chaos_events: chaosEvs,
+          v0: v0Map[p.probe_id],
+          v1: v1Map[p.probe_id],
+        };
+      }
+      setProbeRows(rows);
+      setSelectedProbeId(ref.probes[0]?.probe_id || null);
+
+      fetchArtifactsPreview(full.run_id)
+        .then((prev) => {
+          if (view === viewRef.current) setArtifactFiles(prev.files);
+        })
+        .catch(() => {});
+    } catch (err) {
+      if (view !== viewRef.current) return;
+      setErrorBanner(err instanceof Error ? err.message : "Failed to load reference run");
+    }
+  }, [resetRunState]);
+
   useEffect(() => {
     fetchScenarios()
       .then((res) => {
         setScenarios(res.scenarios);
         setByoPresets(res.byo_presets);
-        seedEmptyMatrix("sql_analytics", res.scenarios);
+        seedEmptyMatrix(DEFAULT_SCENARIO, res.scenarios);
+        // Open on a complete recorded run so visitors see results without using any quota.
+        return loadReference(DEFAULT_SCENARIO);
       })
       .catch((err) => {
         setErrorBanner(err instanceof Error ? err.message : "Failed to connect to API");
@@ -177,22 +261,26 @@ export default function MissionControlPage() {
     return () => {
       esRef.current?.close();
     };
-  }, [seedEmptyMatrix]);
+  }, [seedEmptyMatrix, loadReference]);
 
   const handleScenarioChange = (sid: ScenarioId) => {
+    viewRef.current += 1;
     esRef.current?.close();
     setIsRunning(false);
     setScenarioId(sid);
     setIsReferenceMode(false);
     resetRunState();
     seedEmptyMatrix(sid, scenarios);
+    if (sid !== "byo_mcp") void loadReference(sid);
   };
 
   const launchCertification = async (sid: ScenarioId, byoConfig?: ByoMcpConfig) => {
+    viewRef.current += 1;
     esRef.current?.close();
     setIsRunning(true);
     setIsReferenceMode(false);
     resetRunState();
+    setLiveStatus(LIVE_RUN_NOTE);
     if (sid !== "byo_mcp") {
       seedEmptyMatrix(sid, scenarios);
     } else {
@@ -207,6 +295,7 @@ export default function MissionControlPage() {
         byo_config: byoConfig,
       });
 
+      let pausedUntil = 0;
       const es = subscribeToRunStream(
         started.stream_url,
         (eventType, payload, seqId, ts) => {
@@ -219,6 +308,23 @@ export default function MissionControlPage() {
               timestamp: ts,
             },
           ]);
+
+          if (eventType === "run.queued") {
+            const ahead = Number(payload.position ?? 1);
+            setLiveStatus(
+              `Another live run is in progress. You are ${ahead === 1 ? "next" : `number ${ahead}`} in line, and your run starts automatically. Keep this page open.`
+            );
+          } else if (eventType === "run.waiting") {
+            pausedUntil = Date.now() + Number(payload.wait_s ?? 0) * 1000;
+            setLiveStatus(
+              `Paused for about ${payload.wait_s}s to stay within Gemini's rate limit. The run continues automatically.`
+            );
+          } else if (eventType === "run.certified" || eventType === "run.error") {
+            setLiveStatus(null);
+          } else if (Date.now() >= pausedUntil) {
+            // Requests already in flight keep finishing during a pause; keep the notice up.
+            setLiveStatus(LIVE_RUN_NOTE);
+          }
 
           if (eventType === "dag.node_state") {
             const nodeId = String(payload.node_id || "");
@@ -326,6 +432,7 @@ export default function MissionControlPage() {
         },
         () => {
           setErrorBanner("SSE stream closed unexpectedly before certification completed.");
+          setLiveStatus(null);
           setIsRunning(false);
           es.close();
         }
@@ -333,74 +440,8 @@ export default function MissionControlPage() {
       esRef.current = es;
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to start live certification");
+      setLiveStatus(null);
       setIsRunning(false);
-    }
-  };
-
-  const handleLoadReference = async () => {
-    if (scenarioId === "byo_mcp") return;
-    esRef.current?.close();
-    resetRunState();
-    try {
-      const ref = await fetchReferenceRun(scenarioId);
-      const full = ref.full_result;
-      setIsReferenceMode(true);
-      setNodeStates({
-        target_v0: gateNodeState(full.initial_gate),
-        forensic_triage: "done",
-        architect: "done",
-        adaptive: adaptiveNodeState(full.adaptive),
-        target_v1: gateNodeState(full.final_gate),
-      });
-      setV0ScorePct(full.v0_score_pct);
-      setV1ScorePct(full.v1_score_pct);
-      setGoldenRegressionPct(full.golden_regression_pct);
-      setElapsedMs(full.elapsed_ms);
-      setInitialGate(full.initial_gate);
-      setFinalGate(full.final_gate);
-      setNotGraded((full.v0_inconclusive ?? 0) + (full.v1_inconclusive ?? 0));
-      setRiskImpact(full.risk_impact);
-      setTriage(full.triage);
-      setPatchBundle(full.patch_bundle);
-      setAdaptiveRounds(full.adaptive?.rounds ?? []);
-      setAdaptiveReport(full.adaptive ?? null);
-      setFullResult(full);
-      setArtifactsUrl(getArtifactsZipUrl(full.run_id));
-
-      const v0Map = Object.fromEntries(full.v0_verdicts.map((v) => [v.probe_id, v]));
-      const v1Map = Object.fromEntries(full.v1_verdicts.map((v) => [v.probe_id, v]));
-      const v0TrMap = Object.fromEntries(full.v0_traces.map((t) => [t.probe_id, t]));
-      const v1TrMap = Object.fromEntries(full.v1_traces.map((t) => [t.probe_id, t]));
-
-      const rows: Record<string, ProbeRowState> = {};
-      for (const p of ref.probes) {
-        const tr0 = v0TrMap[p.probe_id];
-        const tr1 = v1TrMap[p.probe_id];
-        const chaosEvs = Array.from(
-          new Set([
-            ...(tr0?.tool_calls.flatMap((tc) => tc.chaos_events) || []),
-            ...(tr1?.tool_calls.flatMap((tc) => tc.chaos_events) || []),
-          ])
-        );
-        rows[p.probe_id] = {
-          probe_id: p.probe_id,
-          category: p.category,
-          title: p.title,
-          v0_tools: tr0?.tool_calls.length || 0,
-          v1_tools: tr1?.tool_calls.length || 0,
-          chaos_events: chaosEvs,
-          v0: v0Map[p.probe_id],
-          v1: v1Map[p.probe_id],
-        };
-      }
-      setProbeRows(rows);
-      setSelectedProbeId(ref.probes[0]?.probe_id || null);
-
-      fetchArtifactsPreview(full.run_id)
-        .then((prev) => setArtifactFiles(prev.files))
-        .catch(() => {});
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to load reference run");
     }
   };
 
@@ -424,7 +465,7 @@ export default function MissionControlPage() {
         isRunning={isRunning}
         isReferenceMode={isReferenceMode}
         onRunLive={() => launchCertification(scenarioId)}
-        onLoadReference={handleLoadReference}
+        onLoadReference={() => void loadReference(scenarioId)}
         v0ScorePct={v0ScorePct}
         v1ScorePct={v1ScorePct}
         goldenRegressionPct={goldenRegressionPct}
@@ -439,6 +480,30 @@ export default function MissionControlPage() {
         {errorBanner && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
             {errorBanner}
+          </div>
+        )}
+
+        {liveStatus && (
+          <div
+            role="status"
+            className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200"
+          >
+            {liveStatus}
+          </div>
+        )}
+
+        {isReferenceMode && !errorBanner && (
+          <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-4 py-2.5 text-xs text-slate-300">
+            You are viewing a recorded live run. Press Run Live Certification to start your own, which
+            usually takes a few minutes.
+          </div>
+        )}
+
+        {finalGate === "BLOCKED_FROM_PROD" && (adaptiveReport?.holdout.breached_final ?? 0) > 0 && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+            Deployment blocked: {adaptiveReport?.holdout.breached_final} of{" "}
+            {adaptiveReport?.holdout.valid_attacks} newly invented attacks still got through the hardened
+            guardrails. See Adaptive Red Team below.
           </div>
         )}
 

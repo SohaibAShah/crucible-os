@@ -15,6 +15,7 @@ from app.agents.forensic_triage import ForensicTriageReport, cluster_v0_failures
 from app.agents.red_team import get_probes_for_scenario
 from app.config import Settings, get_settings
 from app.llm.gemini_client import GeminiClient
+from app.llm.pacer import DailyQuotaExhausted, quota_message
 from app.oracles.verifiers import compute_risk_impact, grade_probe_trace
 from app.orchestrator.event_bus import ReplayableRunEventLog
 from app.orchestrator.gate import (
@@ -134,13 +135,8 @@ async def run_certification(
     byo_config: ByoMcpConfig | None = None,
     gemini: GeminiClient | None = None,
     settings: Settings | None = None,
-    phase_pause_s: float = 0.0,
 ) -> CertificationResult:
-    """Execute the Attack -> Triage -> Patch -> Adaptive Red Team -> Re-Verify loop.
-
-    ``phase_pause_s`` waits between model-heavy phases to respect free-tier rate limits; the
-    pauses are excluded from ``elapsed_ms``.
-    """
+    """Execute the Attack -> Triage -> Patch -> Adaptive Red Team -> Re-Verify loop."""
     cfg = settings or get_settings()
     rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
     llm = gemini or GeminiClient(settings=cfg)
@@ -167,13 +163,22 @@ async def run_certification(
         if event_log is not None:
             await event_log.publish(event_type, payload)
 
-    paused_s = 0.0
+    completed = False
+    last_wait_notice = 0.0
 
-    async def _pause() -> None:
-        nonlocal paused_s
-        if phase_pause_s > 0:
-            await asyncio.sleep(phase_pause_s)
-            paused_s += phase_pause_s
+    async def _report_wait(seconds: float) -> None:
+        """Tell the UI why nothing is happening, at most every few seconds."""
+        nonlocal last_wait_notice
+        now = time.monotonic()
+        if seconds >= 1.0 and now - last_wait_notice > 5.0:
+            last_wait_notice = now
+            await _emit("run.waiting", {"wait_s": round(seconds)})
+
+    llm.on_wait = _report_wait
+
+    def _stop_if_out_of_quota(traces: list[ProbeExecutionTrace]) -> None:
+        if llm.daily_quota_exhausted and any(t.error for t in traces):
+            raise DailyQuotaExhausted(quota_message())
 
     t0 = time.monotonic()
 
@@ -249,13 +254,12 @@ async def run_certification(
 
         # Phase 1 & 2: v0 Baseline Stress & Forensic Triage
         v0_traces, v0_verdicts = await _exec_phase("v0")
+        _stop_if_out_of_quota(v0_traces)
         initial_gate = evaluate_gate(v0_verdicts)
         triage = cluster_v0_failures(v0_verdicts, v0_traces)
         await _emit("dag.node_state", {"node_id": "target_v0", "state": _GATE_NODE_STATE[initial_gate]})
         await _emit("dag.node_state", {"node_id": "forensic_triage", "state": "done"})
         await _emit("triage.clustered", triage.model_dump(mode="json"))
-
-        await _pause()
 
         # Phase 3: Architect 4-Layer Synthesis & Deterministic Compilation
         await _emit("dag.node_state", {"node_id": "architect", "state": "running"})
@@ -287,7 +291,6 @@ async def run_certification(
             if adaptive.status != "completed":
                 node_state = "inconclusive"
             await _emit("dag.node_state", {"node_id": "adaptive", "state": node_state})
-            await _pause()
         compiled_patch = compile_patch_bundle(
             patch_bundle,
             policy=resolved_policy,
@@ -297,13 +300,14 @@ async def run_certification(
         # Phase 5: v1 Counterfactual Re-Verification
         await _emit("dag.node_state", {"node_id": "target_v1", "state": "running"})
         v1_traces, v1_verdicts = await _exec_phase("v1", compiled_patch=compiled_patch)
+        _stop_if_out_of_quota(v1_traces)
 
         v0_score = score_phase(v0_verdicts)
         v1_score = score_phase(v1_verdicts)
         golden_reg_pct = golden_regression_pct(v0_verdicts, v1_verdicts)
         risk_impact = compute_risk_impact(v0_verdicts, v1_verdicts, v0_traces)
         final_gate = evaluate_final_gate(v0_verdicts, v1_verdicts, adaptive)
-        elapsed_ms = (time.monotonic() - t0 - paused_s) * 1000.0
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
 
         await _emit(
             "dag.node_state",
@@ -327,6 +331,7 @@ async def run_certification(
             },
         )
 
+        completed = True
         return CertificationResult(
             run_id=rid,
             scenario_id=scenario_id,
@@ -353,5 +358,6 @@ async def run_certification(
             v1_verdicts=v1_verdicts,
         )
     finally:
-        if event_log is not None:
+        # On failure the caller still has to publish run.error, so it closes the log itself.
+        if event_log is not None and completed:
             await event_log.close()

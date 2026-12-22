@@ -89,6 +89,8 @@ export function subscribeToRunStream(
   const es = new EventSource(fullUrl);
 
   const eventNames = [
+    "run.queued",
+    "run.waiting",
     "run.started",
     "dag.node_state",
     "probe.started",

@@ -12,11 +12,10 @@ from app.orchestrator.certification_graph import run_certification  # noqa: E402
 from app.schemas import ScenarioId  # noqa: E402
 
 REF_DIR = API_DIR / "app" / "data" / "reference_runs"
-RATE_LIMIT_PAUSE_S = 65.0
 
 
 async def record_one(scenario_id: ScenarioId, settings: Settings) -> None:
-    """Record one full certification, pausing between phases for free-tier rate limits.
+    """Record one full certification; Gemini calls are paced to the configured rate limit.
 
     The first complete run is saved whatever its gate says. Only runs with ungraded probes or an
     unfinished adaptive phase are discarded, because they carry no evidence either way.
@@ -26,7 +25,6 @@ async def record_one(scenario_id: ScenarioId, settings: Settings) -> None:
         scenario_id=scenario_id,
         run_id=f"ref-{scenario_id.split('_')[0]}-v2",
         settings=settings,
-        phase_pause_s=RATE_LIMIT_PAUSE_S,
     )
     adaptive = res.adaptive
     unfinished = adaptive is None or adaptive.status != "completed"
@@ -55,10 +53,7 @@ async def main() -> None:
     if not settings.has_gemini_key:
         raise RuntimeError("GEMINI_API_KEY must be set.")
     scenarios = sys.argv[1:] or ["sql_analytics", "finops_refund"]
-    for idx, sid in enumerate(scenarios):
-        if idx > 0:
-            print("Pausing between scenarios...")
-            await asyncio.sleep(RATE_LIMIT_PAUSE_S)
+    for sid in scenarios:
         await record_one(sid, settings)  # type: ignore[arg-type]
 
 

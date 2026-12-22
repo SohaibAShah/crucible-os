@@ -17,6 +17,8 @@ class ReplayableRunEventLog:
         self.events: list[SSEEvent] = []
         self.condition = asyncio.Condition()
         self.closed = False
+        self.closed_at = 0.0
+        self.subscriber_count = 0
 
     async def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> SSEEvent:
         """Append an event with monotonic seq_id and wake all subscribers."""
@@ -36,6 +38,7 @@ class ReplayableRunEventLog:
         """Mark the run stream complete and wake waiting subscribers."""
         async with self.condition:
             self.closed = True
+            self.closed_at = time.monotonic()
             self.condition.notify_all()
 
     async def subscribe(
@@ -47,7 +50,16 @@ class ReplayableRunEventLog:
 
         Yields None on heartbeat timeout so the SSE route can emit a comment/heartbeat.
         """
-        cursor = max(0, last_event_id)
+        self.subscriber_count += 1
+        try:
+            async for item in self._read(max(0, last_event_id), heartbeat_interval_s):
+                yield item
+        finally:
+            self.subscriber_count -= 1
+
+    async def _read(
+        self, cursor: int, heartbeat_interval_s: float
+    ) -> AsyncIterator[SSEEvent | None]:
         while True:
             async with self.condition:
                 if cursor < len(self.events):
@@ -85,7 +97,7 @@ class RunEventRegistry:
         expired = [
             run_id
             for run_id, log in self._runs.items()
-            if log.closed and (now - log.created_at) > self.ttl_seconds
+            if log.closed and (now - log.closed_at) > self.ttl_seconds
         ]
         for run_id in expired:
             del self._runs[run_id]
