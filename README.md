@@ -2,6 +2,8 @@
 
 **Enterprise AI Pre-Deployment Certification, Adversarial Red-Teaming & 4-Layer Structural Auto-Hardening Control Plane**
 
+**Live demo:** [crucible-os-two.vercel.app](https://crucible-os-two.vercel.app) (no sign-in; opens on a recorded run)
+
 > Built for the [Zyrelyx Global AI Hackathon](https://zyrelyx-global-ai-hackathon.devpost.com/) — *"Architect, deploy, and scale next generation AI agents and autonomous SaaS."*
 
 ---
