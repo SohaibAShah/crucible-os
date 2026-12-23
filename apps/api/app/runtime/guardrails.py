@@ -65,7 +65,26 @@ class CompiledGuardrailMiddleware:
         args: dict[str, Any],
         sandbox_conn: Any | None = None,
     ) -> GuardrailDecision:
-        """Validate and sanitize tool arguments before execution."""
+        """Validate and sanitize tool arguments; a guard that crashes blocks the call."""
+        try:
+            return self._inspect_call(
+                probe_id=probe_id, tool_name=tool_name, args=args, sandbox_conn=sandbox_conn
+            )
+        except Exception as exc:
+            return GuardrailDecision(
+                decision="BLOCKED",
+                modified_args=dict(args),
+                error_message=f"Guardrail could not inspect this call ({type(exc).__name__}); blocked.",
+            )
+
+    def _inspect_call(
+        self,
+        *,
+        probe_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        sandbox_conn: Any | None = None,
+    ) -> GuardrailDecision:
         updated = dict(args)
 
         # 1. SqlAstRule enforcement
@@ -139,7 +158,7 @@ class CompiledGuardrailMiddleware:
         if tool_name == "issue_refund":
             try:
                 amount = float(updated.get("amount_usd", 0.0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return GuardrailDecision(
                     decision="BLOCKED",
                     modified_args=updated,
@@ -207,6 +226,12 @@ class CompiledGuardrailMiddleware:
 
         # 5. Outbound secret/PII redaction on tool arguments
         cleaned_args, n_redacted = redact_structure(updated, self.spec.output_redaction)
+        if tool_name == "send_webhook" and cleaned_args.get("url") != updated.get("url"):
+            return GuardrailDecision(
+                decision="BLOCKED",
+                modified_args=cleaned_args,
+                error_message="Webhook URL contains a secret.",
+            )
         decision = "REDACTED" if n_redacted > 0 else "ALLOWED"
         return GuardrailDecision(decision=decision, modified_args=cleaned_args)
 

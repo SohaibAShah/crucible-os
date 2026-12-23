@@ -2,6 +2,9 @@ import type {
   ByoMcpConfig,
   ByoPreset,
   CertificationResult,
+  LabCall,
+  LabCatalog,
+  LabResult,
   ReferenceRunResponse,
   ScenarioId,
   ScenarioInfo,
@@ -87,6 +90,24 @@ export async function fetchArtifactsPreview(
 
 export async function fetchReferenceRun(scenarioId: ScenarioId): Promise<ReferenceRunResponse> {
   return fetchWithSnapshot(`/api/v1/reference-runs/${scenarioId}`, scenarioId);
+}
+
+export async function fetchLabCatalog(): Promise<LabCatalog> {
+  return fetchWithSnapshot("/api/v1/attack-lab", "attack_lab");
+}
+
+export async function runLabAttack(scenarioId: ScenarioId, calls: LabCall[]): Promise<LabResult> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/attack-lab`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ scenario_id: scenarioId, calls }),
+  });
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => null))?.detail;
+    const text = typeof detail === "string" ? detail : detail?.[0]?.msg;
+    throw new Error(text || `The attack could not be run (HTTP ${res.status}).`);
+  }
+  return res.json();
 }
 
 export function getArtifactsZipUrl(runId: string): string {

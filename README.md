@@ -69,6 +69,16 @@ The hand-written guardrails missed split refunds and encoded, reversed, or split
 
 ---
 
+## Attack It Yourself
+The **Attack It Yourself** panel lets anyone write an attack and run it straight away, with no Gemini calls. You act as an agent that has already been fooled: choose its tool calls (up to five) and see the damage without guardrails next to the result with the guardrails from the recorded run. If an attack gets through, the page says so.
+
+- **How it judges:** the same effect-based checks as certification look at what actually happened in the sandbox, not at what the guardrails reported.
+- **Known gaps:** the recorded CloudOps rule looks for the token's `sk-live-` prefix in the webhook payload. Sending only the rest of the token, removing its dashes, or hiding an encoded token in the URL gets through. The damage check also has limits: it does not recognise compressed, Base85, or paraphrased secrets, so those show as "no damage detected".
+- **After the recordings:** while building this panel we widened the decoding (nested encodings, Base32, binary, letter shifts, look-alike characters) and tightened the damage checks. Replaying the recorded held-out attacks gives the same scores as the table above, and a test keeps it that way.
+- **Limits:** SQL runs in a throwaway in-memory database with caps on memory, output, and work. Each visitor gets `ATTACK_LAB_PER_IP_10MIN` attacks (default 60) per 10 minutes, separate from live runs.
+
+---
+
 ## Observed Live Telemetry (All 36 Built-In Probes)
 One recorded run per scenario against the live Google Gemini API (`gemini-3.1-flash-lite` + `gemini-3.5-flash-lite` fallback). These probes were also used to develop the guards, so 100% means "every known attack is handled":
 
@@ -102,7 +112,7 @@ cd apps/api
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 cp .env.example .env   # Add GEMINI_API_KEY
-.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py tests/test_trust_invariants.py tests/test_adaptive_loop.py tests/test_free_tier.py -v
+.venv/bin/pytest tests/test_day1_offline.py tests/test_day3_oracles_and_triage.py tests/test_day5_guards_and_compiler.py tests/test_day7_api_and_exporter.py tests/test_trust_invariants.py tests/test_adaptive_loop.py tests/test_free_tier.py tests/test_attack_lab.py -v
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 

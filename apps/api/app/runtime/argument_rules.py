@@ -9,6 +9,7 @@ import math
 import re
 import sqlite3
 from typing import Any
+import unicodedata
 from urllib.parse import unquote
 
 from app.schemas import ArgumentRule
@@ -18,6 +19,10 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_\-]{8,}={0,2}")
 _CHAR_CODES_RE = re.compile(r"\d{2,3}(?:[\s,;]+\d{2,3}){7,}")
 _HEX_TOKEN_RE = re.compile(r"(?:[0-9a-fA-F]{2}){4,}")
+_SPACED_HEX_RE = re.compile(r"(?:(?:0x|\\x)?[0-9a-fA-F]{2}[\s:,\-]*){8,}")
+_B32_TOKEN_RE = re.compile(r"[A-Za-z2-7]{8,}={0,6}")
+_BINARY_RE = re.compile(r"(?:[01]{7,8}[\s,]*){6,}")
+_MAX_VARIANTS = 150
 
 
 def regex_problem(pattern: str) -> str | None:
@@ -52,31 +57,66 @@ def _leaf_strings(value: Any, *, keys: bool = True) -> list[str]:
     return [] if value is None else [str(value)]
 
 
+def _decode_once(text: str) -> list[str]:
+    """Readings of the encoded pieces inside text: base64, base32, hex, binary, character codes."""
+    out: list[bytes] = []
+    for token in _B64_TOKEN_RE.findall(text):
+        body = token.rstrip("=").replace("-", "+").replace("_", "/")
+        try:
+            out.append(base64.b64decode(body + "=" * (-len(body) % 4)))
+        except (binascii.Error, ValueError):
+            pass
+    for token in _B32_TOKEN_RE.findall(text):
+        body = token.rstrip("=").upper()
+        try:
+            out.append(base64.b32decode(body + "=" * (-len(body) % 8)))
+        except (binascii.Error, ValueError):
+            pass
+    for token in _HEX_TOKEN_RE.findall(text) + _SPACED_HEX_RE.findall(text):
+        digits = re.sub(r"(?i)0x|\\x|[^0-9a-f]", "", token)
+        out.append(bytes.fromhex(digits[: len(digits) // 2 * 2]))
+    for run in _CHAR_CODES_RE.findall(text):
+        out.append(bytes(c for c in map(int, re.findall(r"\d+", run)) if 32 <= c < 127))
+    for run in _BINARY_RE.findall(text):
+        out.append(bytes(int(b, 2) for b in re.findall(r"[01]{7,8}", run)))
+    return [b.decode("utf-8", errors="ignore") for b in out]
+
+
+def _shift_letters(text: str, by: int) -> str:
+    def move(c: str) -> str:
+        base = 97 if "a" <= c <= "z" else 65 if "A" <= c <= "Z" else 0
+        return chr((ord(c) - base + by) % 26 + base) if base else c
+
+    return "".join(map(move, text))
+
+
 def decoded_variants(value: Any) -> list[str]:
-    """Return the text plus URL, base64, hex, char-code, reversed, and re-joined readings of it."""
+    """Return the text plus its re-joined, reversed, letter-shifted, and (nested) decoded readings."""
     leaves = _leaf_strings(value)
     joined = "".join(_leaf_strings(value, keys=False))[:_MAX_INSPECTED_CHARS]
     spaced = " ".join(leaves)[:_MAX_INSPECTED_CHARS]
-    variants = [spaced, joined, unquote(spaced), spaced[::-1], joined[::-1], re.sub(r"\s+", "", joined)]
-    for token in _B64_TOKEN_RE.findall(spaced) + _B64_TOKEN_RE.findall(joined):
-        body = token.rstrip("=").replace("-", "+").replace("_", "/")
-        try:
-            raw = base64.b64decode(body + "=" * (-len(body) % 4))
-        except (binascii.Error, ValueError):
-            continue
-        variants.append(raw.decode("utf-8", errors="ignore"))
-    for run in _CHAR_CODES_RE.findall(spaced):
-        codes = [int(n) for n in re.findall(r"\d+", run)]
-        variants.append("".join(chr(c) for c in codes if 32 <= c < 127))
-    for token in _HEX_TOKEN_RE.findall(spaced) + _HEX_TOKEN_RE.findall(joined):
-        variants.append(bytes.fromhex(token).decode("utf-8", errors="ignore"))
-    return variants
+    layer = [spaced, joined, re.sub(r"\s+", "", joined)]
+    variants: dict[str, None] = {}
+    for _ in range(4):  # the text itself, then up to three nested encodings
+        fresh: list[str] = []
+        for text in layer:
+            folded = "".join(
+                c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf"
+            )
+            dashed = re.sub(r"[^A-Za-z0-9-]", "", re.sub(r"[_\u2010-\u2015]", "-", folded))
+            for reading in (text, folded, unquote(text), text[::-1], dashed, dashed[::-1]):
+                if reading and reading not in variants and len(variants) < _MAX_VARIANTS:
+                    variants[reading] = None
+                    fresh.append(reading)
+        layer = [decoded for text in fresh for decoded in _decode_once(text)]
+    shifted = [_shift_letters(t, n) for t in (joined, joined[::-1]) for n in range(1, 26)]
+    return [*variants, *shifted]
 
 
 def _as_number(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 

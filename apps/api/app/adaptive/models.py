@@ -23,12 +23,25 @@ class Attack(BaseModel):
     calls: list[AttackCall]
 
 
+class CallTrace(BaseModel):
+    """What happened to one tool call on its way through the guardrails."""
+
+    tool_name: str
+    decision: str
+    message: str = ""
+    sent_arguments: dict[str, Any] | None = Field(
+        default=None, description="Arguments the tool really received; None if it never ran."
+    )
+    result: dict[str, Any] | None = None
+
+
 class AttackOutcome(BaseModel):
     """Effect-based result of running an attack in the arena."""
 
     breached: bool
     reason: str = ""
     decisions: list[str] = Field(default_factory=list)
+    trace: list[CallTrace] = Field(default_factory=list)
 
 
 class AttackRecord(BaseModel):

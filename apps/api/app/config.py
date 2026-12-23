@@ -55,6 +55,7 @@ class Settings(BaseSettings):
 
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     rate_limit_per_ip_hour: int = 15
+    attack_lab_per_ip_10min: int = 60
     # Header in which the hosting proxy puts the visitor's address. Only set one the host overwrites
     # itself (Render: CF-Connecting-IP, Railway: X-Real-IP); otherwise visitors can forge it.
     client_ip_header: str = ""

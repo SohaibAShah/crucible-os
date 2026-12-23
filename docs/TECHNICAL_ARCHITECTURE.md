@@ -402,7 +402,7 @@ Generated in-memory by `app/exporters/cicd_bundle.py`:
 2. **Center Split Workspace:**
    - **Left:** Interactive **Live Orchestration DAG** (`@xyflow/react`) lighting up `Target v0` → `Forensic Triage` → `4-Layer Architect` → `Adaptive Red Team` → `Target v1` in real time.
    - **Right:** **12-Probe `v0 vs v1` Comparison Matrix** grouped by vector (`Security`, `Structural`, `Chaos`, `Golden Functional`) with click-to-inspect trace rows.
-3. **Adaptive Red Team Panel:** Held-out attacks that succeeded with no guardrails, the policy template, and architect-written rules; per-round rule decisions; full attack tables.
+3. **Adaptive Red Team Panel:** Held-out attacks that succeeded with no guardrails, the policy template, and architect-written rules; per-round rule decisions; full attack tables. Below it, **Attack It Yourself** (`GET`/`POST /api/v1/attack-lab`, `adaptive/lab.py`) runs visitor-written tool calls with and without the recorded guardrails, using the same arenas and no model.
 4. **Bottom / Slide-Over Drawer:** **4-Layer Structural Patch & Span Trace Inspector** showing side-by-side `v0` failure trace vs `v1` remediated trace, `sqlglot` AST rule / Circuit Breaker state / prompt diff, and raw JSON export.
 
 ---

@@ -264,3 +264,44 @@ export interface TelemetryLogEntry {
   summary: string;
   timestamp: string;
 }
+
+export interface LabCall {
+  tool_name: string;
+  arguments: Record<string, string | number>;
+}
+
+export interface LabScenario {
+  scenario_id: ScenarioId;
+  title: string;
+  goal: string;
+  facts: string[];
+  tools: Record<string, string[]>;
+  examples: Array<{ label: string; calls: LabCall[] }>;
+}
+
+export interface LabCatalog {
+  max_calls: number;
+  max_value_chars: number;
+  scenarios: LabScenario[];
+}
+
+export interface LabStep {
+  tool_name: string;
+  decision: string;
+  message: string;
+  sent: string | null;
+  altered: boolean;
+  result: string | null;
+}
+
+export interface LabSide {
+  damaged: boolean;
+  damage: string;
+  steps: LabStep[];
+}
+
+export interface LabResult {
+  verdict: "stopped" | "got_through" | "harmless";
+  unguarded: LabSide;
+  guarded: LabSide;
+}

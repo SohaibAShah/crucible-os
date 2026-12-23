@@ -55,6 +55,8 @@ def validate_outbound_url(url: str, *, rule: NetworkEgressRule, resolve_dns: boo
     Without ``resolve_dns`` a public name that resolves to a private address is not detected,
     so callers performing real egress without a domain allowlist should enable it.
     """
+    if url != url.strip():
+        raise SsrfGuardViolation("URL has leading or trailing whitespace.")
     raw = (url or "").strip()
     if re.search(r"[\s\\\x00-\x1f]", raw):
         raise SsrfGuardViolation("URL contains whitespace, control characters, or backslashes.")

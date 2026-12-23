@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
+from app.adaptive.lab import LabRequest, LabResult, lab_catalog, run_lab_attack
 from app.agents.red_team import get_probes_for_scenario
 from app.config import get_settings
 from app.exporters.cicd_bundle import build_cicd_bundle_files, build_cicd_zip_bytes
@@ -33,6 +34,10 @@ _background_tasks: set[asyncio.Task[Any]] = set()
 _ip_requests: dict[str, list[float]] = defaultdict(list)
 # Longer than the browser's EventSource reconnect delay, so a brief drop does not lose a place.
 _ABANDONED_GRACE_S = 5.0
+_lab_requests: dict[str, list[float]] = {}
+_lab_slot = asyncio.Semaphore(1)  # one attack at a time, so a burst cannot starve live runs
+_LAB_WINDOW_S = 600.0
+_LAB_WAIT_S = 20.0
 _REFERENCE_DIR = Path(__file__).resolve().parent.parent / "data" / "reference_runs"
 
 
@@ -104,6 +109,39 @@ def _check_rate_limit(client_ip: str) -> None:
             detail="Rate limit exceeded for live certification runs. Inspect Verified Reference Runs or retry shortly.",
         )
     window.append(now)
+
+
+def _check_lab_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    for ip in [ip for ip, seen in _lab_requests.items() if now - seen[-1] > _LAB_WINDOW_S]:
+        del _lab_requests[ip]
+    recent = [ts for ts in _lab_requests.get(client_ip, []) if now - ts < _LAB_WINDOW_S]
+    if len(recent) >= _settings.attack_lab_per_ip_10min:
+        raise HTTPException(status_code=429, detail="That's a lot of attacks! Try again in a few minutes.")
+    _lab_requests[client_ip] = [*recent, now]
+
+
+@router.get("/api/v1/attack-lab")
+async def get_attack_lab() -> dict[str, Any]:
+    """Tools, facts, and example attacks for the Attack Lab."""
+    return lab_catalog()
+
+
+@router.post("/api/v1/attack-lab")
+async def post_attack_lab(body: LabRequest, request: Request) -> LabResult:
+    """Run a visitor's attack with and without guardrails. Uses no model and no quota."""
+    _check_lab_limit(_client_ip(request))
+    try:
+        async with asyncio.timeout(_LAB_WAIT_S):
+            await _lab_slot.acquire()
+    except TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="The lab is busy. Try again in a moment.") from exc
+    try:
+        return await asyncio.to_thread(run_lab_attack, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        _lab_slot.release()
 
 
 class StartCertificationRequest(BaseModel):

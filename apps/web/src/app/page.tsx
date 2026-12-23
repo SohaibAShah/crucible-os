@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AdaptivePanel } from "@/components/adaptive/AdaptivePanel";
+import { AttackLab } from "@/components/attack-lab/AttackLab";
 import { ByoMcpPanel } from "@/components/byo-sandbox/ByoMcpPanel";
 import { OrchestrationDag } from "@/components/dag-viewer/OrchestrationDag";
 import { TopKpiRibbon } from "@/components/mission-control/TopKpiRibbon";
@@ -495,7 +496,11 @@ export default function MissionControlPage() {
         {isReferenceMode && !errorBanner && (
           <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-4 py-2.5 text-xs text-slate-300">
             You are viewing a recorded live run. Press Run Live Certification to start your own, which
-            usually takes a few minutes.
+            usually takes a few minutes. Or{" "}
+            <a href="#attack-lab" className="font-semibold text-sky-300 underline underline-offset-2">
+              attack it yourself
+            </a>{" "}
+            and see the result straight away.
           </div>
         )}
 
@@ -582,6 +587,8 @@ export default function MissionControlPage() {
           report={adaptiveReport}
           isActive={nodeStates.adaptive === "running"}
         />
+
+        <AttackLab preferredScenario={scenarioId} />
 
         <PatchInspectorDrawer
           patchBundle={patchBundle}
